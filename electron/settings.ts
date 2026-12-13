@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import { paths } from './paths.js';
-import type { DeepPartial, Settings } from '../shared/types.js';
-import { MAGPIE_BASE_URL, OLLAMA_BASE_URL, magpieBaseUrl, magpieReasoningEffort, ollamaBaseUrl, openaiCompatibleBaseUrl } from './magpie.js';
+import type { DeepPartial, ProviderConfig, Settings } from '../shared/types.js';
+import { magpieReasoningEffort } from './magpie.js';
+import { compatibleSettings, magpieBaseUrl, ollamaBaseUrl, textEndpoint } from './provider-url.js';
+import { DEFAULT_MODELS, PROVIDER_URLS, isHttpProvider, providerAddress, providerUrl, type HttpProvider } from '../shared/provider-endpoints.js';
 import { REASONING_EFFORTS } from '../shared/model-reasoning.js';
 
 const DEFAULTS: Settings = {
@@ -11,22 +13,22 @@ const DEFAULTS: Settings = {
     activeProvider: 'openai',
     concurrency: 4,
     providers: {
-      magpie: { baseUrl: MAGPIE_BASE_URL, model: '', temperature: 0.2 },
+      magpie: { baseUrl: PROVIDER_URLS.magpie, model: '', temperature: 0.2 },
       openai: {
-        baseUrl: 'https://api.openai.com/v1',
+        baseUrl: PROVIDER_URLS.openai,
         apiKey: '',
-        model: 'gpt-4o-mini',
+        model: DEFAULT_MODELS.openai,
         temperature: 0.2,
       },
       deepseek: {
-        baseUrl: 'https://api.deepseek.com/v1',
+        baseUrl: PROVIDER_URLS.deepseek,
         apiKey: '',
-        model: 'deepseek-chat',
+        model: DEFAULT_MODELS.deepseek,
         temperature: 0.2,
       },
-      ollama: { baseUrl: OLLAMA_BASE_URL, model: 'qwen2.5:7b' },
-      deepl: { apiKey: '', endpoint: 'https://api-free.deepl.com/v2/translate' },
-      google: { apiKey: '' },
+      ollama: { baseUrl: PROVIDER_URLS.ollama, model: DEFAULT_MODELS.ollama },
+      deepl: { apiKey: '', endpoint: PROVIDER_URLS.deepl },
+      google: { apiKey: '', endpoint: PROVIDER_URLS.google },
       echo: {},
     },
   },
@@ -41,79 +43,154 @@ function deepMerge<T>(base: T, patch: unknown): T {
   if (!isObject(base) || !isObject(patch)) return (patch === undefined ? base : patch) as T;
   const out: Record<string, unknown> = { ...base };
   for (const [key, value] of Object.entries(patch)) {
-    if (value === undefined) continue;
+    if (value === undefined || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
     const current = out[key];
     out[key] = isObject(current) && isObject(value) ? deepMerge(current, value) : value;
   }
   return out as T;
 }
 
+// Translate legacy text-service baseUrl before defaults can mask it with endpoint.
+function mergeSettings(base: Settings, patch: DeepPartial<Settings>): Settings {
+  const input = structuredClone(patch);
+  for (const id of ['deepl', 'google'] as const) {
+    const config = input?.translate?.providers?.[id];
+    if (config?.baseUrl !== undefined) {
+      config.endpoint ??= config.baseUrl;
+      delete config.baseUrl;
+    }
+  }
+  return deepMerge(structuredClone(base), input);
+}
+
+function normalizeProvider(id: HttpProvider, draft: ProviderConfig, previous: ProviderConfig, change?: ProviderConfig): ProviderConfig {
+  let config = { ...draft };
+  if (id === 'deepl' || id === 'google') config.endpoint = textEndpoint(id, draft);
+  else if (id === 'magpie') config.baseUrl = magpieBaseUrl(providerAddress(id, draft));
+  else if (id === 'ollama') config.baseUrl = ollamaBaseUrl(providerAddress(id, draft));
+  else {
+    // A mode inferred from the previous route must not silently carry to a new host.
+    const reset = change?.baseUrl !== undefined && change.api === undefined && previous.api === 'responses'
+      && previous.baseUrl !== change.baseUrl;
+    config = compatibleSettings(id, reset ? { ...draft, api: 'chat-completions' } : draft);
+  }
+  // A partial address patch must not inherit credentials from the previous origin.
+  if (config.apiKey) {
+    const origin = new URL(providerAddress(id, config)).origin;
+    if (change?.apiKey && change.apiKeyOrigin === undefined && change.apiKey !== previous?.apiKey) {
+      config.apiKeyOrigin = origin;
+    }
+    const inheritedAcrossOrigins = change?.apiKey === undefined && previous?.apiKeyOrigin !== origin;
+    if (inheritedAcrossOrigins || config.apiKeyOrigin !== origin) config.apiKey = '';
+  }
+  if (!config.apiKey) delete config.apiKeyOrigin;
+  return config;
+}
+
+function decodeSettings(text: string): Settings {
+  const parsed: unknown = JSON.parse(text);
+  if (!isObject(parsed) || ['reading', 'reflow', 'translate'].some(key => parsed[key] !== undefined && !isObject(parsed[key]))) {
+    throw new Error('invalid settings document');
+  }
+  const providers = isObject(parsed.translate) ? parsed.translate.providers : undefined;
+  if (providers !== undefined && (!isObject(providers) || Object.values(providers).some(value => !isObject(value)))) {
+    throw new Error('invalid provider settings');
+  }
+  const raw = parsed as DeepPartial<Settings>;
+  const result = mergeSettings(DEFAULTS, raw);
+  for (const [id, saved] of Object.entries(result.translate.providers)) {
+    if (!isHttpProvider(id) || !saved) continue;
+    // Respect a complete /responses or /chat/completions URL on the very first read,
+    // even if the previous application did not persist an explicit protocol field.
+    const config = (id === 'openai' || id === 'deepseek') && providerUrl(providerAddress(id, saved))
+      ? compatibleSettings(id, saved) : saved;
+    result.translate.providers[id] = config;
+    if (!config.apiKey) continue;
+    // Older versions ignored Google's address and DeepL's baseUrl. A formerly inert
+    // override must never receive a credential or a paper just because the app updated.
+    const legacy = raw.translate?.providers?.[id];
+    const oldAddress = id === 'google' ? PROVIDER_URLS.google : id === 'deepl'
+      ? legacy?.endpoint ?? PROVIDER_URLS.deepl : legacy?.baseUrl ?? PROVIDER_URLS[id];
+    const boundOrigin = config.apiKeyOrigin ?? providerUrl(oldAddress)?.origin;
+    if (boundOrigin && boundOrigin === providerUrl(providerAddress(id, config))?.origin) {
+      config.apiKeyOrigin = boundOrigin;
+    } else {
+      config.apiKey = '';
+      delete config.apiKeyOrigin;
+    }
+  }
+  return result;
+}
+
 let cache: Settings | null = null;
+let readFailure: 'invalid' | 'unreadable' | undefined;
+
+function loadSettings(): Settings {
+  readFailure = undefined;
+  let text: string;
+  try {
+    text = fs.readFileSync(paths.config(), 'utf8');
+  } catch (error) {
+    // Missing at first launch is expected. Other I/O failures say nothing about file contents.
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') readFailure = 'unreadable';
+    return structuredClone(DEFAULTS);
+  }
+  try { return decodeSettings(text); }
+  catch {
+    readFailure = 'invalid';
+    return structuredClone(DEFAULTS);
+  }
+}
 
 export const settings = {
   get(): Settings {
-    if (cache) return cache;
-    try {
-      const raw = fs.readFileSync(paths.config(), 'utf8');
-      cache = deepMerge(DEFAULTS, JSON.parse(raw));
-    } catch {
-      cache = structuredClone(DEFAULTS);
-    }
-    return cache;
+    return cache ??= loadSettings();
   },
 
   set(patch: DeepPartial<Settings>): Settings {
-    const next = deepMerge(settings.get(), patch);
+    // Recheck an existing file before replacing it: it could have been damaged or
+    // repaired since startup. Failed reads never replace a known good runtime snapshot.
+    try {
+      if (!cache || readFailure || fs.statSync(paths.config(), { throwIfNoEntry: false })?.isFile()) {
+        const current = loadSettings();
+        if (!readFailure) cache = current;
+      }
+    } catch { readFailure = 'unreadable'; }
+    if (readFailure === 'invalid') throw new Error('config.json 内容无效，原文件未覆盖。请备份并修复配置文件后重试。');
+    if (readFailure === 'unreadable') throw new Error('无法读取 config.json，原文件未覆盖。请检查文件位置与访问权限后重试。');
+    const previous = settings.get();
+    const next = mergeSettings(previous, patch);
+    const active = next.translate.activeProvider;
+    if (active !== 'echo' && !isHttpProvider(active)) throw new Error('请选择可用的翻译服务');
     if (!Number.isInteger(next.translate.concurrency) || next.translate.concurrency < 1 || next.translate.concurrency > 16) {
       throw new Error('翻译并发数必须是 1–16 的整数');
     }
-    for (const [provider, config] of Object.entries(next.translate.providers)) {
+    for (const [id, config] of Object.entries(next.translate.providers)) {
+      if (!config || typeof config !== 'object') throw new Error('翻译服务配置无效');
       if (config.reasoningEffort !== undefined && !REASONING_EFFORTS.includes(config.reasoningEffort)) {
-        throw new Error(`${provider} 的思考程度无效，请重新选择`);
+        throw new Error(`${id} 的思考程度无效，请重新选择`);
       }
+      if (!isHttpProvider(id)) continue;
+      const change = patch.translate?.providers?.[id];
+      if (!change && id !== active) continue;
+      if (!providerUrl(providerAddress(id, config))) throw new Error('请输入有效的 HTTP(S) 接口地址，不得包含账号、密钥或片段');
+      next.translate.providers[id] = normalizeProvider(id, config, previous.translate.providers[id], change);
     }
-    for (const [provider, defaultBase, label] of [
-      ['openai', 'https://api.openai.com/v1', 'OpenAI 兼容接口'],
-      ['deepseek', 'https://api.deepseek.com/v1', 'DeepSeek 接口'],
-    ] as const) {
-      const config = next.translate.providers[provider];
-      if (typeof config?.baseUrl === 'string' && config.baseUrl.trim()) {
-        next.translate = {
-          ...next.translate,
-          providers: {
-            ...next.translate.providers,
-            [provider]: { ...config, baseUrl: openaiCompatibleBaseUrl(config.baseUrl, defaultBase, label) },
-          },
-        };
-      }
-    }
-    const ollamaConfig = next.translate.providers.ollama;
-    if (ollamaConfig && typeof ollamaConfig.baseUrl === 'string') {
-      next.translate = {
-        ...next.translate,
-        providers: {
-          ...next.translate.providers,
-          ollama: { ...ollamaConfig, baseUrl: ollamaBaseUrl(ollamaConfig.baseUrl) },
-        },
-      };
-    }
-    if (next.translate.activeProvider === 'magpie') {
+    if (active === 'magpie') {
       const config = next.translate.providers.magpie;
-      if (typeof config?.model !== 'string' || !config.model.trim()) {
-        throw new Error('请先获取并选择 Magpie 模型');
-      }
+      if (typeof config?.model !== 'string' || !config.model.trim()) throw new Error('请先获取并选择 Magpie 模型');
       magpieReasoningEffort(config);
-      next.translate = {
-        ...next.translate,
-        providers: {
-          ...next.translate.providers,
-          magpie: { ...config, baseUrl: magpieBaseUrl(config.baseUrl ?? ''), model: config.model.trim() },
-        },
-      };
+      config.model = config.model.trim();
     }
     const tmp = `${paths.config()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, paths.config());
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(next, null, 2), { mode: 0o600 });
+      fs.renameSync(tmp, paths.config());
+    } catch (error) {
+      throw Object.assign(new Error('无法保存本机设置。请检查目录权限和可用空间，原设置未更改。'), {
+        code: (error as NodeJS.ErrnoException).code,
+      });
+    }
     cache = next;
     try {
       fs.chmodSync(paths.config(), 0o600);
@@ -124,7 +201,6 @@ export const settings = {
   },
 
   providers() {
-    const s = settings.get();
     return [
       {
         id: 'magpie',
@@ -138,7 +214,7 @@ export const settings = {
         label: 'OpenAI 兼容接口',
         needsKey: true,
         needsBaseUrl: true,
-        defaultModel: s.translate.providers.openai?.model ?? 'gpt-4o-mini',
+        defaultModel: DEFAULT_MODELS.openai,
         hint: '任何兼容 /chat/completions 的服务都可用（OpenAI、SiliconFlow、Azure 网关、vLLM…）',
       },
       {
@@ -146,15 +222,15 @@ export const settings = {
         label: 'DeepSeek',
         needsKey: true,
         needsBaseUrl: true,
-        defaultModel: 'deepseek-chat',
-        hint: 'https://api.deepseek.com/v1',
+        defaultModel: DEFAULT_MODELS.deepseek,
+        hint: PROVIDER_URLS.deepseek,
       },
       {
         id: 'ollama',
         label: '本地 Ollama',
         needsKey: false,
         needsBaseUrl: true,
-        defaultModel: 'qwen2.5:7b',
+        defaultModel: DEFAULT_MODELS.ollama,
         hint: '完全离线，需先 `ollama pull qwen2.5:7b`',
       },
       {

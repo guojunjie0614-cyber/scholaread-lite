@@ -1,6 +1,6 @@
 import { unionRects } from './regions';
 import { restoreFormula, type FormulaRule } from './formula-structure';
-import { MATH_FONT, MATH_SYMBOL, MATH_EXTENSION_FONT } from './math-fonts';
+import { MATH_FONT, MATH_SYMBOL, MATH_EXTENSION_FONT, EQUATION_NUMBER } from './math-fonts';
 export interface MathItem {
   str: string;
   x: number;
@@ -26,8 +26,6 @@ export interface EqRegion {
   structureWarnings?: string[];
 }
 
-// Theses and books number by chapter: (4.1), (2-1).
-const NUMBER = /^\(\s*\d{1,3}(?:[.\-–]\d{1,3})?[a-z]?\s*\)$/i;
 interface Row {
   items: MathItem[];
   y: number;
@@ -50,19 +48,33 @@ function rowsOf(items: MathItem[], body: number): Row[] {
     row.x0 = Math.min(row.x0, item.x);
     row.x1 = Math.max(row.x1, item.x + item.w);
   }
-  for (const row of rows) {
+  for (const [index, row] of rows.entries()) {
     row.items.sort((a, b) => a.x - b.x);
     row.text = row.items.map(x => x.str).join(' ').replace(/\s+/g, ' ').trim();
-    const ink = row.items.filter(x => x.str.trim() && !NUMBER.test(x.str.trim()));
+    const ink = row.items.filter(x => x.str.trim() && !EQUATION_NUMBER.test(x.str.trim()));
     const math = ink.filter(x => MATH_FONT.test(x.font) || MATH_SYMBOL.test(x.str));
     row.ratio = math.reduce((s, x) => s + x.w, 0) / Math.max(1, ink.reduce((s, x) => s + x.w, 0));
     // Vocabulary in a small script is not prose: “sum-weight” and “comb”
     // are ordinary Roman fonts inside perfectly valid formulae.
     const plain = ink.filter(x => !MATH_FONT.test(x.font) && x.h >= body * .85).map(x => x.str).join(' ');
     const words = plain.match(/[A-Za-z]{2,}/g) ?? [];
+    // TeX uses Computer Modern Roman for prose as well as equation labels.
+    // Long words at body size separate sentences from the adjacent math group;
+    // retain the stricter symbol, number and fraction evidence below.
+    const romanSentence = !MATH_SYMBOL.test(row.text) &&
+      ink.some(it => /(?:^|\+)CMR\d+$/i.test(it.font) && it.h >= body * .85) &&
+      /[A-Za-z]{5,}/.test(row.text) && (row.text.match(/[A-Za-z]{3,}/g) ?? []).length >= 3;
     // Chinese prose has no Latin words; a run of Han characters is equally decisive.
     const han = (plain.match(/[\u3400-\u9fff]/g) ?? []).length;
-    row.prose = (words.length >= 2 && row.ratio < .55) ||
+    // A one-word wrap at the left margin can sit closer to the display
+    // below than its superscripts do. Prefer the established text flow when
+    // font, line pitch, indent and a preceding long line agree.
+    const prev = rows[index - 1];
+    const wrapped = prev?.prose && words.length === 1 && ink.length === 1 && row.ratio === 0 &&
+      words[0].length >= 3 && row.text.length <= words[0].length + 1 &&
+      row.y - prev.y <= body * 1.55 && Math.abs(row.x0 - prev.x0) <= body * .35 &&
+      prev.x1 - row.x1 >= body * 6 && prev.items.some(it => it.font === ink[0].font && Math.abs(it.h - ink[0].h) < body * .1);
+    row.prose = wrapped || romanSentence || (words.length >= 2 && row.ratio < .55) ||
       (/^(where|with|for|and|thus|here|using|let)\b/i.test(plain.trim()) && row.ratio < .6) || words.length >= 4 || han >= 6;
   }
   assignScriptProse(rows, body);
@@ -127,7 +139,7 @@ export function extractMathRegions(items: MathItem[], body: number, pageWidth: n
     // Figure labels can widen the measured column; justified prose marks the real right margin.
     const proseRights = rows.filter(row => row.prose && row.x1 - row.x0 > (col.x1 - col.x0) * .5).map(row => row.x1).sort((a, b) => a - b);
     const textRight = proseRights.length >= 3 ? proseRights[Math.floor(proseRights.length / 2)] : col.x1;
-    const anchors = own.filter(it => NUMBER.test(it.str.trim()) && it.h > body * .75 &&
+    const anchors = own.filter(it => EQUATION_NUMBER.test(it.str.trim()) && it.h > body * .75 &&
       (Math.abs(it.x + it.w - col.x1) < Math.max(9, body) || Math.abs(it.x + it.w - textRight) < Math.max(9, body) || spacedRowEnd(it)));
     for (const row of rows) {
       if (row.items.some(it => anchors.includes(it)) && /[=∈<>≤≥≈]/.test(row.text)) row.prose = false;
@@ -148,7 +160,7 @@ export function extractMathRegions(items: MathItem[], body: number, pageWidth: n
     // to the formula above would duplicate part of the picture in a second crop.
     const pictureNumber = (row: Row) => {
       const ink = row.items.filter(it => it.str.trim());
-      return ink.length > 0 && ink.every(it => NUMBER.test(it.str.trim())) &&
+      return ink.length > 0 && ink.every(it => EQUATION_NUMBER.test(it.str.trim())) &&
         obstacles.some(r => r.y0 <= row.y && r.y1 >= row.y && r.x1 <= ink[0].x + 1);
     };
     for (const row of rows) {
@@ -167,7 +179,7 @@ export function extractMathRegions(items: MathItem[], body: number, pageWidth: n
       const first = rows.indexOf(group[0]), last = rows.indexOf(group.at(-1)!);
       const isolated = !(rows[first - 1]?.prose && group[0].y - rows[first - 1].y < body * 1.1) &&
         !(rows[last + 1]?.prose && rows[last + 1].y - group.at(-1)!.y < body * 1.1);
-      const display = group.some(row => row.ratio >= .65 && MATH_SYMBOL.test(row.text) &&
+      const display = group.some(row => row.ratio >= .65 && MATH_SYMBOL.test(row.text) && !/^∗+$/.test(row.text) &&
         row.x0 - col.x0 >= body * .9 && col.x1 - row.x1 >= body * .9);
       if (!numbers.length && !(display && isolated)) continue;
       if (!selected.some(it => MATH_SYMBOL.test(it.str)) && selected.filter(it => MATH_FONT.test(it.font)).length < 2) continue;

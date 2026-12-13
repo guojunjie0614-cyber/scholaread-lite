@@ -5,65 +5,23 @@ import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
+import { openTestLibrary } from './fixtures/library.mjs';
+import { pdfDocument } from './fixtures/pdf.mjs';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const temporary = await fs.mkdtemp(path.join(os.tmpdir(), 'scholarlite-library-'));
 const library = path.join(temporary, 'library');
 const source = path.join(temporary, 'Original paper.pdf');
-let database;
-globalThis.libraryHandlers = new Map();
+let test;
 try {
-  await fs.mkdir(library);
-  await fs.writeFile(source, '%PDF-1.4\n% local test fixture');
-  const stubs = {
-    electron: `export const ipcMain = {handle: (name, handler) => globalThis.libraryHandlers.set(name, handler)};
-      export const app = {getPath: () => ${JSON.stringify(temporary)}, getAppPath: () => ${JSON.stringify(root)}};
-      export const BrowserWindow = {fromWebContents: () => null,getAllWindows:()=>[]}; export const dialog = {}; export const nativeTheme = {};
-      export const shell = {showItemInFolder: file => {globalThis.revealedFile = file;}};`,
-    './paths.js': `import fs from 'node:fs'; import path from 'node:path';
-      export const paths = {ensure() {}, db: () => ${JSON.stringify(path.join(temporary, 'library.db'))}};
-      export const storePdf = (source,id) => {const name=id+'.pdf';fs.copyFileSync(source,path.join(${JSON.stringify(library)},name));return name;};
-      export const resolvePaperFile = name => {const file=path.join(${JSON.stringify(library)},name);return fs.existsSync(file)?file:null;};`,
-    './metadata.js': `export const guessFromFileName = () => ({title:'Original paper'}); export const lookupMeta = async () => null;`,
-    './settings.js': 'export const settings = {};',
-    './chat/ipc.js': 'export const registerChatIpc=()=>{};',
-    './chat/service.js': 'export const stopChatAgents=()=>{};',
-    './library-import-ipc.js': 'export const registerLibraryImportIpc=()=>{};',
-    './formula-ocr.js': 'export const recognizeFormula = () => {};',
-    './ocr.js': 'export const recognizeText = () => {};',
-    './translate.js': 'export const translateBatch = () => {}; export const refreshTranslationQueue=()=>{}; export const readCachedTranslations=()=>[]; export class TranslationBatchFailure extends Error {}',
-  };
-  await build({
-    stdin: {
-      contents:
-        "export { registerIpc } from './electron/ipc.ts'; export { db, papers, blocks, notes, progress } from './electron/db.ts';",
-      resolveDir: root,
-    },
-    bundle: true,
-    platform: 'node',
-    format: 'esm',
-    outfile: path.join(temporary, 'test.mjs'),
-    plugins: [
-      {
-        name: 'isolated-library',
-        setup(builder) {
-          builder.onResolve({ filter: /.*/ }, (args) =>
-            args.path in stubs ? { path: args.path, namespace: 'test' } : undefined,
-          );
-          builder.onLoad({ filter: /.*/, namespace: 'test' }, (args) => ({
-            contents: stubs[args.path],
-            loader: 'js',
-          }));
-        },
-      },
-    ],
-  });
-  const { registerIpc, db, papers, blocks, notes, progress } = await import(
-    pathToFileURL(path.join(temporary, 'test.mjs'))
-  );
-  database = db;
-  registerIpc();
-  const invoke = (name, ...args) => globalThis.libraryHandlers.get(name)({}, ...args);
-  const paper = await invoke('papers:importPath', source);
+  test = await openTestLibrary(temporary, root);
+  const { db, papers, blocks, notes, progress, invoke } = test;
+  async function importPaper(label, ids = []) {
+    await fs.writeFile(source, pdfDocument(label));
+    const result = await invoke('papers:import', ids, [source]);
+    assert.equal(result.imported, 1, result.firstIssue);
+    return papers.get(result.firstId);
+  }
+  const paper = await importPaper('original');
   const copied = path.join(library, paper.fileName);
   assert.equal(await fs.readFile(copied, 'utf8'), await fs.readFile(source, 'utf8'));
   const updated = invoke('papers:update', paper.id, {
@@ -88,7 +46,7 @@ try {
   });
   progress.set(paper.id, { page: 1, scroll: 20, mode: 'reflow' });
   invoke('app:reveal', paper.id);
-  assert.equal(globalThis.revealedFile, copied);
+  assert.equal(test.hooks.revealedFile, copied);
   const exported = path.join(temporary, 'notes.md');
   await invoke('notes:exportMarkdown', paper.id, exported);
   assert.match(await fs.readFile(exported, 'utf8'), /Keep until deletion/);
@@ -101,8 +59,8 @@ try {
   assert.match(await fs.readFile(source, 'utf8'), /%PDF-1.4/);
   assert.throws(() => invoke('papers:remove', paper.id), /文献不存在/);
   // Real IPC collection operations preserve a single shared paper record.
-  const a = await invoke('papers:importPath', source);
-  const b = await invoke('papers:importPath', source);
+  const a = await importPaper('paper A');
+  const b = await importPaper('paper B');
   const parent = invoke('collections:create', 'Circuits');
   const child = invoke('collections:create', 'SRAM', parent.id);
   const other = invoke('collections:create', 'GNSS');
@@ -117,9 +75,9 @@ try {
   invoke('collections:addPapers', [a.id, b.id], [child.id, other.id]);
   assert.deepEqual(new Set(papers.get(a.id).collectionIds), new Set([child.id, other.id]));
   assert.equal(papers.get(a.id).fileName, a.fileName);
-  const c = await invoke('papers:importPath', source, [parent.id]);
+  const c = await importPaper('paper C', [parent.id]);
   assert.deepEqual(c.collectionIds, [parent.id]);
-  await assert.rejects(invoke('papers:importPath', source, ['missing']), /分类不存在/);
+  await assert.rejects(invoke('papers:import', ['missing'], [source]), /分类不存在/);
   invoke('collections:removePapers', [a.id], child.id);
   assert.deepEqual(papers.get(a.id).collectionIds, [other.id]);
   assert.throws(() => invoke('collections:addPapers', [a.id, 'missing'], [parent.id]), /不存在/);
@@ -203,8 +161,6 @@ try {
     'PASS import copy, metadata/tags, Finder target, note export, cascading deletion, original-file preservation',
   );
 } finally {
-  database?.close();
-  delete globalThis.libraryHandlers;
-  delete globalThis.revealedFile;
+  test?.close();
   await fs.rm(temporary, { recursive: true, force: true });
 }

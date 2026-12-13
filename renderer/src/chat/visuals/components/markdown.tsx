@@ -1,6 +1,5 @@
 // Adapted from thesysdev/open-intelligent-ui (MIT); see THIRD_PARTY_NOTICES.md.
 import { Fragment, type ReactNode } from "react";
-import { webUrl } from "./style";
 
 // A small Markdown renderer that builds React elements and never injects HTML.
 // Inline: **bold**, *italic*, ~~strike~~, `code`, [text](https://...).

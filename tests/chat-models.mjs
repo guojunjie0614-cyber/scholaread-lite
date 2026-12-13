@@ -59,6 +59,48 @@ if(m.type!=='control_request'||m.request.subtype!=='initialize') process.exit(23
 write({type:'control_response',response:{subtype:'success',request_id:m.request_id,response:{models:${JSON.stringify(claudeRows)},account:{secret:'DO-NOT-EXPOSE'},commands:[{description:'DO-NOT-EXPOSE'}]}}});});`);
   const agy = await fixture('agy', `if(process.argv[2]!=='models') process.exit(24);process.exit(1);`);
   const provider = (id, executablePath, config = {}) => ({ id, label: id, executablePath, config, available: true, images: true });
+  // Provider changes become visible only after atomic persistence, never on a failed save.
+  const { createProviderSettings } = await bundle('electron/chat/providers.ts', 'provider-settings');
+  const profile = path.join(root, 'fixture-settings');
+  const file = path.join(profile, 'agents.json'), staging = file + '.tmp';
+  await fs.mkdir(profile);
+  const previous = { executablePath: codex, model: 'model-a', effort: 'low' };
+  const updated = { executablePath: codex, model: 'model-b' };
+  const legacyFile = JSON.stringify({ codex: { ...previous, unusedSecret: 'DO-NOT-EXPOSE' } });
+  await fs.writeFile(file, legacyFile);
+  const config = createProviderSettings(profile);
+  assert.deepEqual(config.get('codex').config, previous);
+  assert.ok(!JSON.stringify(config.list()).includes('DO-NOT-EXPOSE'));
+  await fs.mkdir(staging);
+  assert.throws(() => config.configure('codex', updated), /原设置未更改/);
+  assert.deepEqual(config.get('codex').config, previous);
+  assert.equal(await fs.readFile(file, 'utf8'), legacyFile);
+  await fs.rmdir(staging);
+  await fs.rename(file, file + '.backup');
+  await fs.mkdir(file);
+  assert.throws(() => config.configure('codex', updated), /原设置未更改/);
+  assert.deepEqual(config.get('codex').config, previous);
+  assert.equal(await fs.readFile(file + '.backup', 'utf8'), legacyFile);
+  await fs.rmdir(file);
+  await fs.rename(file + '.backup', file);
+  config.configure('codex', updated);
+  assert.deepEqual(createProviderSettings(profile).get('codex').config, updated);
+  await fs.writeFile(file, '{ "codex": "DO-NOT-EXPOSE');
+  const damaged = createProviderSettings(profile);
+  assert.ok(damaged.list().every(item => !item.available && item.unavailableReason.includes('agents.json')));
+  assert.throws(() => damaged.configure('codex', previous), /修复 agents.json/);
+  assert.equal(await fs.readFile(file, 'utf8'), '{ "codex": "DO-NOT-EXPOSE');
+
+  // The old fixture completes after the new connection is selected and cached.
+  let selected = provider('codex', codex, { model: 'model-a' });
+  const switching = createModelCatalog(profile, () => [selected]);
+  const outstanding = switching();
+  selected = { ...provider('claude', null, { model: 'custom-b' }), available: false };
+  const switched = await switching();
+  assert.equal(switched.models[0].model, 'custom-b');
+  assert.equal((await outstanding).models[0].model, 'model-a');
+  assert.equal(await switching(), switched, 'a late previous catalogue must not evict the new one');
+
   const getCatalog = createModelCatalog(root, () => [provider('codex', codex), provider('claude', claude), provider('agy', agy, { model: 'configured-agy' })]);
   const catalog = await getCatalog();
   assert.equal(catalog.models.length, 7);

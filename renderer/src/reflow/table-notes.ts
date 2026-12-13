@@ -1,4 +1,4 @@
-import type { RawItem } from './analyze';
+import type { RawItem } from './text-layout';
 import { parseCaption } from './captions';
 import { unionRects, type PageRegion, type Rect } from './regions';
 import type { TextRun } from '@shared/types';

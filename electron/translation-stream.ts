@@ -20,11 +20,12 @@ export class TranslationSegments {
   private seen = new Set<number>();
   private allowed: Set<number>;
 
-  constructor(private ids: number[], private publish: (index: number, text: string) => void) {
+  constructor(private ids: number[], private publish: (index: number, text: string) => void, private onFirstContent?: () => void) {
     this.allowed = new Set(ids);
   }
 
   feed(text: string) {
+    if (this.onFirstContent && text.trim()) { this.onFirstContent(); this.onFirstContent = undefined; }
     this.raw += text;
     this.pending += text;
     let end: number;

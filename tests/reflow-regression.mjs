@@ -9,7 +9,7 @@ import { OPS } from 'pdfjs-dist/legacy/build/pdf.mjs';
 const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'scholarlite-regression-'));
 try {
   const modules = {};
-  for (const name of ['analyze', 'regions', 'math', 'captions', 'figure-plates']) {
+  for (const name of ['analyze', 'algorithms', 'page-text', 'native-text', 'glyph-recovery', 'text-layout', 'regions', 'math', 'captions', 'figure-plates']) {
     const file = path.join(tmp, `${name}.mjs`);
     await build({ entryPoints: [`renderer/src/reflow/${name}.ts`], bundle: true, platform: 'node', format: 'esm', outfile: file, plugins: [{ name: 'pdfjs-node', setup(build) { build.onResolve({ filter: /^pdfjs-dist$/ }, () => ({ path: path.resolve('node_modules/pdfjs-dist/legacy/build/pdf.mjs'), external: true })); } }] });
     modules[name] = await import(pathToFileURL(file));
@@ -30,6 +30,324 @@ try {
   let count = 0;
   const check = async (name, fn) => { await fn(); count++; console.log(`ok ${count} - ${name}`); };
 
+  await check('a centered author row interrupted by a synthetic gutter space reads before the affiliation', async () => {
+    const columns = Array.from({ length: 10 }, (_, i) => [
+      item('The left column describes an experiment.', 50, 220 + i * 14, 230),
+      item('The right column presents the results.', 320, 220 + i * 14, 230),
+    ]).flat();
+    const title = item('A visual study of sparse information processing', 110, 80, 380, 16);
+    const split = [item('Ana Clark Bob Reed', 120, 124, 170, 12), item(' ', 290, 124, 26, 12),
+      item('陈亚 李欣', 316, 124, 164, 12)];
+    const affiliation = item('Northwest University', 240, 140, 120, 11);
+    const blocks = await analyzePage(page([title, ...split, affiliation, ...columns]), 1, 'byline', { keepFigures: true });
+    const names = blocks.find(b => b.readingRole === 'authors');
+    assert.equal(names?.text, 'Ana Clark Bob Reed 陈亚 李欣');
+    assert.equal(names.textRuns.map(r => r.text).join(''), names.text);
+    assert.equal(blocks[blocks.indexOf(names) + 1].text, 'Northwest University');
+    assert(blocks.findIndex(b => b.text.includes('left column')) < blocks.findIndex(b => b.text.includes('right column')));
+    const noTitle = await analyzePage(page([...split, affiliation, ...columns]), 1, 'independent', { keepFigures: true });
+    assert(!noTitle.some(b => b.readingRole === 'authors' || b.text.includes('Ana Clark') && b.text.includes('陈亚')));
+  });
+  await check('a monotone right-edge track separates contents rows without splitting headings or years in prose', async () => {
+    const fields = ['Distribution', 'Results', '中文文本处理', 'Architecture', 'Appendices'];
+    const buildRows = (pages, shifted = false) => fields.flatMap((field, i) => [
+      item(`${i + 1}.1`, 50, 120 + i * 15, 17),
+      item(field, 78, 120 + i * 15, 110),
+      item(String(pages[i]), 520 - String(pages[i]).length * 5 - (shifted && i === 2 ? 60 : 0), 120 + i * 15, String(pages[i]).length * 5),
+    ]);
+    const read = items => analyzePage(page(items), 2, 'index', { keepFigures: true });
+    const entries = await read(buildRows([5, 7, 7, 12, 18]));
+    assert.equal(entries.length, 5);
+    assert(entries.every((b, i) => b.kind === 'li' && b.text.includes(fields[i]) && b.textRuns.map(r => r.text).join('') === b.text));
+    for (const rows of [buildRows([9, 8, 7, 6, 5]), buildRows([4, 5, 6, 7, 8], true)]) {
+      assert(!(await read(rows)).some(b => b.kind === 'li'));
+    }
+    const prose = fields.flatMap((field, i) => [
+      item('This text describes yearly findings through', 50, 120 + i * 14, 340),
+      item(String(2020 + i), 393, 120 + i * 14, 20),
+    ]);
+    assert(!(await read(prose)).some(b => b.kind === 'li'));
+  });
+  await check('aligned text-only grids retain the header above the first stroke across scales', async () => {
+    for (const scale of [.75, 1, 1.3]) {
+      const glyph = (text, x, y, w) => item(text, x * scale, y * scale, w * scale, 10 * scale);
+      const cells = [
+        ['Task', 'Language', 'Result'], ['Speech', 'English', 'Allowed'], ['Image', 'French', 'Skipped'],
+        ['Paper', '中文', 'Passed'], ['Article', 'Polish', 'Pending'],
+      ].flatMap((row, i) => row.map((text, j) => glyph(text, 60 + j * 110, [96, 113, 126, 145, 158][i], text.length * 5)));
+      const caption = glyph('Table 9: Categories by task.', 75, 187, 245);
+      const rules = [100, 134, 165].map(y => [45, y, 360, y].map(x => x * scale));
+      const blocks = await analyzePage(page([...cells, caption], rules), 7, 'categories', { keepFigures: true });
+      const table = blocks.find(b => b.kind === 'table');
+      assert(table && table.crop[1] < 90 * scale);
+      assert.match(table.text, /^Task\s+Language\s+Result/);
+      assert.match(table.text, /Paper\s+中文\s+Passed/);
+      assert.equal(blocks.find(b => b.kind === 'caption').parentBlockId, table.id);
+      assert.equal(blocks.filter(b => b.text.includes('Task')).length, 1);
+    }
+  });
+  await check('two matching grid widths never consume the prose or captions between them', async () => {
+    const grid = dy => [100, 118, 133].flatMap((y, i) => ['A', 'B', 'C'].map((name, j) =>
+      item(name + i, 170 + 80 * j, y + dy, 14, 9)));
+    const rules = [86, 107, 141, 286, 307, 341].map(y => [154, y, 388, y]);
+    const blocks = await analyzePage(page([
+      ...grid(0), item('Table 1: First set of comparisons.', 92, 161, 350, 9),
+      item('A full-width paragraph separates two tables with matching widths.', 60, 200, 430),
+      item('A second line of prose continues across both borders.', 60, 215, 440),
+      ...grid(200), item('Table 2: Another set of comparisons.', 115, 361, 320, 9),
+    ], rules), 4, 'adjacent', { keepFigures: true });
+    const tables = blocks.filter(b => b.kind === 'table');
+    assert.equal(tables.length, 2);
+    assert(tables[0].crop[3] < 151 && tables[1].crop[1] > 275);
+    assert.equal(blocks.filter(b => b.kind === 'caption').length, 2);
+    assert(blocks.some(b => b.kind === 'p' && b.text.includes('separates two tables')));
+  });
+  await check('a ruled numerical table above its caption preserves searchable data without adjacent prose', async () => {
+    const rows = [120, 134, 148].flatMap((y, i) => [item(`${80 + i}%`, 112, y, 28, 9), item(`${91 + i}.4`, 300, y, 25, 9)]);
+    const mock = page([
+      item('A paragraph before the table stays in reading order.', 80, 65, 384),
+      item('Method', 110, 96, 55, 9), item('Results', 299, 96, 46, 9), ...rows,
+      item('Table 8: Ablation data for the tasks.', 105, 182, 265, 9),
+      item('A paragraph after the caption stays outside the crop.', 80, 218, 385),
+    ], [[90, 80, 420, 80], [90, 105, 420, 105], [90, 158, 420, 158]]);
+    const blocks = await analyzePage(mock, 3, 'bottom-table', { keepFigures: true });
+    const table = blocks.find(b => b.kind === 'table');
+    assert(table && table.crop[1] < 80 && table.crop[3] > 158 && table.crop[3] < 173);
+    assert.match(table.text, /80%\s+91\.4/);
+    assert.deepEqual(blocks.map(b => b.kind), ['p', 'table', 'caption', 'p']);
+    const plain = await analyzePage(mock, 3, 'bottom-table', { keepFigures: false });
+    assert(!plain.some(b => b.kind === 'table'));
+    assert(plain.some(b => b.text.includes('91.4')));
+  });
+  await check('prose between rules or a gap before a table caption is not table content', async () => {
+    const rules = [[90, 80, 420, 80], [90, 105, 420, 105], [90, 158, 420, 158]];
+    const caption = item('Table 8: The following results.', 110, 191, 265, 9);
+    for (const data of [
+      [item('A prose note between dividers.', 112, 117, 280)],
+      [item('80', 112, 117, 20), item('90', 300, 117, 20), item('83', 112, 134, 20), item('95', 300, 134, 20),
+        item('An intervening sentence.', 112, 172, 200)],
+    ]) {
+      const blocks = await analyzePage(page([...data, caption], rules), 3, 'prose', { keepFigures: true });
+      assert(!blocks.some(b => b.kind === 'table'));
+    }
+  });
+  await check('a chart retains rotated x labels but not its caption or following paragraph', async () => {
+    const label = (str, x) => ({ ...item(str, x, 226, 72, 7), transform: [2, -6, 6, 2, x, 574] });
+    const chart = (extra = []) => page([
+      ...extra, label('Calculus', 117), label('Science', 224), label('Physics', 430),
+      item('Exam', 262, 295, 25, 7),
+      item('Figure 4. A chart with sloping x-axis labels.', 110, 318, 360, 8),
+      item('The following paragraph must stay outside the chart extent.', 70, 355, 420),
+      item('This continuation gives the body a stable size on the page.', 70, 367, 420),
+    ], [[100, 85, 470, 225]]);
+    const blocks = await analyzePage(chart(), 6, 'axes', { keepFigures: true });
+    const figure = blocks.find(b => b.kind === 'figure');
+    assert(figure && figure.crop[3] >= 295 && figure.crop[3] < 311);
+    assert(blocks.some(b => b.kind === 'caption' && b.parentBlockId === figure.id));
+    assert(!blocks.some(b => /Calculus|Science|Physics|Exam/.test(b.text)));
+    assert(blocks.some(b => b.text.startsWith('The following paragraph')));
+    const blocked = chart([item('Ordinary prose between a graphic and a later caption.', 99, 265, 380)]);
+    const other = await analyzePage(blocked, 6, 'interrupted', { keepFigures: true });
+    assert(other.some(b => b.text.startsWith('Ordinary prose')));
+    assert(other.find(b => b.kind === 'figure').crop[3] < 255);
+  });
+  await check('compact CJK titles and overprinted author names do not absorb bilingual abstracts', async () => {
+    const paints = (text, y, h) => [...text].flatMap((str, i) =>
+      [0, .015, .03].map(shift => item(str, 180 + (i * 1.03 + shift) * h, y, h, h)));
+    const mock = page([
+      ...paints('大语言模型在中文文本纠错任务的评测', 90, 14),
+      ...paints('穆玲玲，崔佳佳', 125, 12), item('郑州大学计算机与人工智能学院', 170, 143, 200),
+      ...paints('摘要', 200, 12),
+      item('我们评测了不同语言模型，并记录了每种模型的中文纠错性能。', 65, 225, 460),
+      item('Fine-Tuning Large Language Models', 160, 300, 280, 13),
+      item('Abstract', 264, 380, 58, 12),
+      item('This paper compares multiple language models on a shared task.', 65, 404, 460),
+    ]);
+    const blocks = await analyzeDocument({ numPages: 1, getPage: async () => mock }, 'han', { keepFigures: true });
+    assert.equal(blocks[0].kind, 'h1');
+    assert.equal(blocks[0].text, '大语言模型在中文文本纠错任务的评测');
+    assert.equal(blocks[1].readingRole, 'authors');
+    assert.equal(blocks[2].readingRole, 'affiliations');
+    assert.equal(blocks[3].kind, 'h2');
+    assert.equal(blocks.find(b => b.text.startsWith('Fine-Tuning')).readingRole, undefined);
+  });
+  await check('a solitary footnote star is not evidence of a display equation', () => {
+    const star = { str: '∗', x: 78, y: 752, w: 4, h: 6, font: 'CMSY6' };
+    const note = { str: '通讯作者', x: 84, y: 755, w: 32, h: 8, font: 'Song' };
+    assert.deepEqual(extractMathRegions([star, note], 10, 600, [{ x0: 50, x1: 550 }]), []);
+  });
+  await check('Computer Modern Roman sentences stay prose next to a genuine numbered equation', () => {
+    const ink = (str, x, y, w, font = 'CMR10') => ({ str, x, y, w, h: 10, font });
+    const rows = [
+      ink('This paper introduces the system evaluated below.', 50, 85, 485),
+      ink('x', 230, 100, 8, 'CMMI10'), ink('=', 245, 100, 8), ink('y', 260, 100, 8, 'CMMI10'),
+      ink('(1)', 530, 100, 20), ink('Language models are evaluated in both languages.', 50, 115, 495),
+    ];
+    const eqs = extractMathRegions(rows, 10, 600, [{ x0: 50, x1: 550 }]);
+    assert.equal(eqs.length, 1);
+    assert.equal(eqs[0].eqNo, '(1)');
+    assert.deepEqual(eqs[0].items.map(it => it.str), ['x', '=', 'y', '(1)']);
+  });
+  await check('a shifted Roman ToUnicode page requires a matching font and complete offset evidence', () => {
+    const { recoverEncodedGlyphs } = modules['glyph-recovery'];
+    const encode = text => [...text].map(c => String.fromCharCode(0x5700 + c.charCodeAt(0))).join('');
+    const alphabet = Array.from({ length: 256 }, (_, n) => String.fromCharCode(n));
+    const font = {
+      name: 'ABCDEF+CMR10', type: 'Type1', composite: false, differences: [],
+      toUnicode: { _map: alphabet.map(encode) }, defaultEncoding: alphabet,
+      toFontChar: alphabet.map((_, n) => 0xe000 + n),
+    };
+    const input = encode('Large Language Models (LLMs) di\x0berent 2018');
+    assert.equal(recoverEncodedGlyphs(input, font), 'Large Language Models (LLMs) different 2018');
+    assert.equal(recoverEncodedGlyphs(encode('NLPCC') + '和' + encode('CGED'), font), 'NLPCC和CGED');
+    for (const override of [
+      { composite: true }, { name: 'ABCDEF+gbsnu57' }, { type: 'TrueType' },
+      { defaultEncoding: alphabet.with(65, 'Alpha') },
+      { toUnicode: { _map: font.toUnicode._map.with(10, 'x') } },
+    ]) assert.equal(recoverEncodedGlyphs(input, { ...font, ...override }), input);
+  });
+  await check('CJK synthetic bold removes only overlapping paints, even across a joined run', () => {
+    const glyph = (str, x, y = 100, font = 'Song') => ({ str, x, y, h: 10, w: str.length * 10, font, bold: false });
+    const { collapseOverprints } = modules['native-text'];
+    const source = [glyph('中', 0), glyph('中', .15), glyph('中', .3),
+      glyph('文', 10.3), glyph('文', 10.45), glyph('文文', 10.6), glyph('文', 20.75), glyph('文', 20.9),
+      glyph('本', 30.9), glyph('本', 31.05), glyph('本', 31.2)];
+    const result = collapseOverprints(source);
+    assert.equal(result.map(it => it.str).join(''), '中文文本');
+    assert(result.every(it => it.bold));
+    assert(!source.some(it => it.bold), 'do not mutate source glyphs');
+    const controls = [glyph('玲', 20), glyph('玲', 30), glyph('玲', 30, 110), glyph('玲', 30, 110, 'Hei'),
+      glyph('L', 80), glyph('L', 80.1), glyph('文', 90), glyph('文', 91)];
+    assert.deepEqual(collapseOverprints(controls), controls);
+    assert.equal(collapseOverprints([glyph('中文', 20), glyph('中文', 20)]).length, 1);
+  });
+  await check('only repeated large central diagonal overlays are removed, not unique or axis text', async () => {
+    const angled = (str, a, b) => ({ ...item(str, 0, 0, 84), transform: [a, b, -b, a, 295, 360] });
+    const analyze = async (mark, repeated) => {
+      const getPage = async p => page([item('The original horizontal paragraph remains readable.', 40, 125, 430),
+        ...(repeated || p === 1 ? [mark] : [])]);
+      const blocks = await analyzeDocument({ numPages: 3, getPage }, 'overlay', { keepFigures: true });
+      return blocks.map(b => b.text).join(' ');
+    };
+    assert.doesNotMatch(await analyze(angled('STAMP', 60, 60), true), /STAMP/);
+    assert.match(await analyze(angled('STAMP', 60, 60), false), /STAMP/);
+    assert.match(await analyze(angled('AXIS', 0, 10), true), /AXIS/);
+    assert.match(await analyze(angled('Label', 8, 8), true), /Label/);
+  });
+  await check('lexicon and layout share text only within one analysis, including simultaneous reloads', async () => {
+    const run = async text => {
+      const mock = page([item(text, 45, 140, 320)]);
+      let reads = 0, cleanups = 0;
+      const read = mock.getTextContent;
+      mock.getTextContent = () => { reads++; return read(); };
+      mock.cleanup = () => { cleanups++; };
+      const pdf = { numPages: 1, getPage: async () => mock };
+      const blocks = await analyzeDocument(pdf, 'same-id', { keepFigures: true });
+      assert.equal(reads, 1);
+      assert.equal(cleanups, 2);
+      assert.deepEqual(blocks.map(b => b.text), [text]);
+    };
+    await Promise.all([run('Original text from one PDF file.'), run('Different text from a replacement file.')]);
+    await run('Reopened once again after both completed.');
+  });
+  await check('the page text buffer has both count and size bounds and consumes entries once', () => {
+    const buffer = new modules['page-text'].PageTextBuffer();
+    const text = { items: [item('short', 30, 20)], styles: {} };
+    for (let p = 1; p <= 129; p++) buffer.remember(p, text);
+    assert.equal(buffer.take(129), undefined);
+    assert.equal(buffer.take(128), text);
+    assert.equal(buffer.take(128), undefined);
+    buffer.clear();
+    assert.equal(buffer.take(1), undefined);
+    buffer.remember(1, { ...text, items: Array(32768).fill(text.items[0]) });
+    assert.equal(buffer.take(1), undefined);
+    buffer.remember(2, { ...text, items: [item('x'.repeat(8 * 1024 * 1024), 30, 20)] });
+    assert.equal(buffer.take(2), undefined);
+    buffer.remember(3, text);
+    assert.equal(buffer.take(3), text);
+  });
+  await check('affine bounds enclose all corners under rotation, reflection and shear', () => {
+    for (const [a, b, c, d, e, f] of [[0, 1, -1, 0, 600, 0], [-2, 0, 0, -3, 22, 17], [1, -.2, .3, 1.1, 23, -44]]) {
+      const points = [12, -6].flatMap(x => [-1, 8].map(y => [a * x + c * y + e, b * x + d * y + f]));
+      const xs = points.map(p => p[0]), ys = points.map(p => p[1]);
+      assert.deepEqual(modules.regions.transformRect([a, b, c, d, e, f], 12, -1, -6, 8), {
+        x0: Math.min(...xs), x1: Math.max(...xs), y0: Math.min(...ys), y1: Math.max(...ys),
+      });
+    }
+  });
+  await check('long synthetic whitespace runs are evaluated once and do not split touching glyphs', () => {
+    let reads = 0;
+    const glyph = (str, x) => ({ get str() { reads++; return str; }, y: 80, h: 10, w: 4, x, font: 'Times', bold: false });
+    const blanks = Array.from({ length: 512 }, () => glyph(' ', 5));
+    const text = x => modules['text-layout'].toLines([glyph('X', 1), ...blanks, glyph('Y', x)])[0].text;
+    assert.equal(text(5.1), 'XY');
+    assert.equal(text(16), 'X Y');
+    assert(reads < 30 * blanks.length);
+  });
+  await check('a script equidistant from two baselines honors insertion order across bucket boundaries', () => {
+    const glyph = (str, y, h) => ({ str, y, h, x: 100, w: 10, font: 'Times', bold: false });
+    const upper = glyph('a', 99, 10), lower = glyph('b', 107, 10), script = glyph('2', 103, 4);
+    const { toLines } = modules['text-layout'];
+    assert.deepEqual(toLines([upper, lower, script]).map(line => line.items), [[upper], [lower, script]]);
+    assert.deepEqual(toLines([lower, upper, script]).map(line => line.items), [[upper, script], [lower]]);
+  });
+  await check('dense two-column pages do not repeatedly rescan all glyph heights or text for each probe', () => {
+    let heights = 0, strings = 0;
+    const items = Array.from({ length: 80 }, (_, i) => [45, 318].flatMap(x =>
+      Array.from({ length: 10 }, (_, j) => ({
+        get str() { strings++; return 'word'; },
+        get h() { heights++; return 10; },
+        x: x + j * 24, y: i * 14 + 60, w: 19, font: 'Times', bold: false,
+      })))).flat();
+    const gutter = detectGutter(items, 600);
+    assert.equal(gutter, 300);
+    assert(strings < 10 * items.length, 'gutter probes must reuse band ink');
+    const lines = modules['text-layout'].toLines(items, 12, gutter);
+    assert.equal(lines.length, 160);
+    assert(lines.every(line => line.items.length === 10));
+    assert(heights < 50 * items.length, 'do not recalculate row size per candidate');
+    assert.equal(detectGutter(items, Infinity), null);
+  });
+  await check('an aborted analysis neither opens pages nor returns a stale document', async () => {
+    const signal = AbortSignal.abort();
+    const pdf = { numPages: 1, getPage: () => assert.fail('should not open an aborted page') };
+    await assert.rejects(analyzeDocument(pdf, 'aborted', { keepFigures: true, signal }), { name: 'AbortError' });
+  });
+  await check('cancelling during either pass cleans up the current page and skips OCR and subsequent work', async () => {
+    for (const stage of ['open', 'lexicon', 'geometry', 'ocr', 'progress']) {
+      const controller = new AbortController();
+      const { signal } = controller;
+      const cancelAt = name => { if (stage === name) controller.abort(); };
+      let opened = 0, cleaned = 0, ocr = 0, progress = 0;
+      const mock = page([]);
+      const { getTextContent, getOperatorList } = mock;
+      mock.cleanup = () => { cleaned++; };
+      mock.getTextContent = () => { cancelAt('lexicon'); return getTextContent(); };
+      mock.getOperatorList = () => { cancelAt('geometry'); return getOperatorList(); };
+      const pdf = { numPages: 2, getPage: async () => { opened++; cancelAt('open'); return mock; } };
+      const pending = analyzeDocument(pdf, 'cancel', {
+        keepFigures: true, signal,
+        ocrPage: async (_page, received) => {
+          assert.equal(received, signal);
+          ocr++;
+          cancelAt('ocr');
+          return [];
+        },
+        onProgress: () => { progress++; cancelAt('progress'); },
+      });
+      await assert.rejects(pending, error => error === signal.reason, stage);
+      assert.equal(opened, ['open', 'lexicon'].includes(stage) ? 1 : 3, stage);
+      assert.equal(cleaned, opened, stage);
+      assert.equal(ocr, ['ocr', 'progress'].includes(stage) ? 1 : 0, stage);
+      assert.equal(progress, stage === 'progress' ? 1 : 0, stage);
+    }
+  });
+  await check('page load failures identify the page and preserve the PDF error', async () => {
+    const cause = new Error('missing data');
+    const pdf = { numPages: 1, getPage: async () => { throw cause; } };
+    await assert.rejects(analyzeDocument(pdf, 'error', { keepFigures: true }),
+      error => error.cause === cause && error.message === '第 1 页解析失败：missing data');
+  });
   await check('caption labels support dotted identifiers and distinguish punctuation from prose', () => {
     assert.deepEqual(parseCaption('Figure 3.2.7: A complete plate.'), {
       kind: 'figure', label: '3.2.7', hasDelimiter: true, text: 'A complete plate.',
@@ -692,6 +1010,25 @@ try {
       'We evaluate high-dimensional data and performance in a candidate-record architecture with Q = Q. In this setup, we keep high-dynamic signals intact, while hardware and software on the dataset reduce bandwidth, overhead, and workload for realization, eventually achieving lower latency and highest near sensor and machine accuracy in state-of-the-art brain-computer systems with closed-loop and weak-inversion circuits using early-stopping.',
     );
     assert.equal(blocks[1].textRuns.map(r => r.text).join(''), blocks[1].text);
+  });
+  await check('monospaced listings retain each column and leave equations, transcripts and prose alone', async () => {
+    const { identifyAlgorithms } = modules.algorithms;
+    const { toLines } = modules['text-layout'];
+    const example = ['def combine(items):', '  value = 0', '  for x in items:', '    value += x', '  return value', 'print(combine(a))'];
+    const lines = (text, x, font = 'Courier', y = 100) => text.map((s, i) => ({
+      str: s.trim(), font, x: x + s.search(/\S/) * 5, y: y + i * 10, w: s.trim().length * 5, h: 8, bold: false,
+    }));
+    const regions = items => identifyAlgorithms(items, [], 8, toLines);
+    const actual = regions([...lines(example, 50), ...lines(example, 320), ...lines(['After the code comes ordinary prose.'], 50, 'Times', 165)]);
+    assert.equal(actual.length, 2);
+    assert(actual[0].x1 < actual[1].x0);
+    assert(actual.every(box => box.text.includes('value += x') && !box.text.includes('ordinary prose')));
+    assert.deepEqual(regions(lines(example, 50, 'Times')), []);
+    assert.deepEqual(regions(lines(example.map(s => s.trim()), 50)), []);
+    assert.deepEqual(regions(lines(['f(a) = a', '  y = x', '  z = y', 'x = 0', '  E = mc²', 'p = q'], 50)), []);
+    assert.deepEqual(regions(lines(['A: First line', '  B: Reply', '  C: Third line', 'A: Continue', '  return the key', 'A: Done'], 50)), []);
+    assert.deepEqual(regions([...lines(example.slice(0, 3), 50), ...lines(['Prose'], 50, 'Times', 130),
+      ...lines(example.slice(3), 50, 'Courier', 140)]), []);
   });
   await check('same-column stacked tables separated by prose keep column gutter and absorb outlined footnotes', async () => {
     const items = [

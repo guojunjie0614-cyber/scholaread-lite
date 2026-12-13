@@ -89,6 +89,44 @@ try {
     settings.set({ translate: { providers: { openai: { baseUrl: 'http://localhost:8000' } } } }).translate.providers.openai.baseUrl,
     'http://localhost:8000',
   );
+  // The library can still open on defaults, but an unrelated save must not overwrite a damaged file.
+  const loadFresh = async tag => (await import(pathToFileURL(bundlePath).href + '?' + tag)).settings;
+  const valid = await fs.readFile(config, 'utf8');
+  const activeSnapshot = structuredClone(settings.get());
+  await fs.writeFile(config, '{"interrupted":');
+  assert.throws(() => settings.set({ theme: 'light' }), /内容无效/);
+  assert.equal(await fs.readFile(config, 'utf8'), '{"interrupted":');
+  assert.deepEqual(settings.get(), activeSnapshot);
+  await fs.writeFile(config, valid);
+  assert.deepEqual(settings.set({}), activeSnapshot);
+  for (const [index, broken] of ['{"private":"DO-NOT-EXPOSE",', 'null', '[]', '{"translate":{"providers":null}}'].entries()) {
+    await fs.writeFile(config, broken);
+    const damaged = await loadFresh('invalid' + index);
+    assert.equal(damaged.get().theme, 'auto');
+    assert.throws(() => damaged.set({ theme: 'light' }), error => {
+      assert.match(error.message, /内容无效/);
+      assert.ok(!error.message.includes('DO-NOT-EXPOSE') && !error.message.includes(temporary));
+      return true;
+    });
+    assert.equal(await fs.readFile(config, 'utf8'), broken);
+    await assert.rejects(fs.access(staging), { code: 'ENOENT' });
+    await fs.writeFile(config, valid);
+    const repaired = damaged.set({ theme: 'light' });
+    assert.equal(repaired.translate.activeProvider, 'deepl', 'repaired files are reloaded, not replaced with fallback defaults');
+    assert.equal(repaired.translate.concurrency, 16);
+  }
+  await fs.rename(config, backup);
+  await fs.mkdir(config);
+  const inaccessible = await loadFresh('unreadable');
+  assert.throws(() => inaccessible.set({ theme: 'dark' }), /无法读取 config.json/);
+  assert.ok((await fs.stat(config)).isDirectory());
+  await fs.rmdir(config);
+  await fs.rename(backup, config);
+  assert.equal(inaccessible.set({ theme: 'dark' }).translate.activeProvider, 'deepl');
+  await fs.rename(config, backup);
+  const fresh = await loadFresh('first-run');
+  assert.equal(fresh.set({ theme: 'light' }).theme, 'light');
+  assert.equal(JSON.parse(await fs.readFile(config, 'utf8')).theme, 'light');
   console.log('PASS settings defaults, concurrency/thinking validation, atomic write and rename failure, recovery and readback');
 } finally {
   await fs.rm(temporary, { recursive: true, force: true });

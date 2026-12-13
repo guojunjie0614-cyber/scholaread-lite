@@ -1,4 +1,4 @@
-/** Small complete programs used in generation guidance and UI acceptance. */
+/** Complete OpenUI programs used by the visual library regression suite. */
 export const chartExample = `root = Col([Title("两组实测延迟", "md"), Chart("bar", [{"方法": "A", "延迟": 12}, {"方法": "B", "延迟": 8}], "方法", ["延迟"]), Caption("延迟单位：ms；示例数据，非论文测量值。")])`;
 export const sliderExample = `$s = 50
 root = Col([Title("稀疏度与理想操作数", "md"), Slider($s, 0, 90, 5, "稀疏度", "%"), Chart("bar", [{"方案": "稠密", "操作数": 100}, {"方案": "跳零", "操作数": 100 - $s}], "方案", ["操作数"]), Text("剩余操作数：" + @Format(100 - $s)), Caption("假设各操作开销相同且无控制开销；用于理解趋势。")])`;

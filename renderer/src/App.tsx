@@ -1,13 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DragEvent as ReactDragEvent } from 'react';
 import type { Block, Note, Paper, PaperMetadataChange, ProviderInfo, Settings, Collection, AppAppearance } from '@shared/types';
 import { api } from '@/lib/api';
 import { CHAT_MIN_WIDTH, readerLayout } from '@/lib/reader-layout';
-import { loadPdf, releasePdfResources, type PDFDocumentProxy } from '@/lib/pdf';
-import { recognizePage } from '@/reflow/ocr';
-import { analyzeDocument, REFLOW_ENGINE_VERSION } from '@/reflow/analyze';
+import { usePaperSession } from '@/components/usePaperSession';
 import { Library } from '@/components/Library';
-import { Reader } from '@/components/Reader';
+import { Reader, type ReaderNavigation } from '@/components/Reader';
 import { NotesPanel } from '@/components/NotesPanel';
 import { SettingsDialog, type SettingsSection } from '@/components/SettingsDialog';
 import { LibraryHome } from '@/components/LibraryHome';
@@ -20,8 +18,6 @@ import { isReadingContent } from '@shared/reading-content';
 import { ChatPanel } from '@/chat/ChatPanel';
 import { ReaderAIContext } from '@/components/ReaderAIContext';
 import '@/components/reader-ai.css';
-
-type Mode = 'reflow' | 'faithful';
 
 export default function App() {
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -36,14 +32,7 @@ export default function App() {
     collection?: Collection;
     parentId?: string | null;
   } | null>(null);
-  const [currentId, setCurrentId] = useState<string | null>(null);
-  const [doc, setDoc] = useState<PDFDocumentProxy | null>(null);
-  const [analysisRevision, setAnalysisRevision] = useState(0);
-  const [blocks, setBlocks] = useState<Block[]>([]);
-  const [notes, setNotes] = useState<Note[]>([]);
-  const [analyzing, setAnalyzing] = useState<{ done: number; total: number } | null>(null);
-  const [mode, setMode] = useState<Mode>('reflow');
-  const [originalPage, setOriginalPage] = useState<{ paperId: string; page: number } | null>(null);
+  const reader = useRef<ReaderNavigation>(null);
   const [panelOpen, setPanelOpen] = useState(true);
   const [panelTab, setPanelTab] = useState<'notes' | 'outline' | 'ai'>('notes');
   const [chatRequest, setChatRequest] = useState<ChatRequest | null>(null);
@@ -64,28 +53,19 @@ export default function App() {
     return () => window.removeEventListener('resize', resize);
   }, []);
 
-  const docRef = useRef<PDFDocumentProxy | null>(null);
-  const currentIdRef = useRef(currentId);
-  currentIdRef.current = currentId;
-  const settingsRef = useRef<Settings | null>(null);
   const importRef = useRef<() => Promise<void>>(async () => {});
   const importing = useRef(false);
-  const choosePaper = useCallback((id: string | null) => {
-    setOriginalPage(null);
-    currentIdRef.current = id;
-    setCurrentId(id);
+  const toastTimer = useRef<number | null>(null);
+
+  const notify = useCallback((msg: string) => {
+    setToast(msg);
+    if (toastTimer.current) window.clearTimeout(toastTimer.current);
+    toastTimer.current = window.setTimeout(() => setToast(null), 3200);
   }, []);
-  const openOriginalPage = useCallback((page: number) => {
-    const paperId = currentIdRef.current;
-    if (!paperId) return;
-    setOriginalPage({ paperId, page });
-    setMode('faithful');
-  }, []);
-  useEffect(() => {
-    if (mode !== 'faithful' || !originalPage || originalPage.paperId !== currentId || !doc) return;
-    const target = document.querySelector(`.reader-scroll [data-page="${originalPage.page}"]`);
-    if (target) { target.scrollIntoView({ block: 'start' }); setOriginalPage(null); }
-  }, [originalPage, mode, currentId, doc]);
+
+  const { currentId, currentIdRef, choosePaper, doc, readerRevision, blocks, setBlocks,
+    notes, setNotes, analyzing, reanalyze } = usePaperSession(setPapers, settings?.reflow.keepFigures ?? true, notify);
+
   const openMenu = (paper: Paper, position: { x: number; y: number }) =>
     setPaperTarget({ paper, ...position });
   const chooseScope = (next: LibraryScope) => {
@@ -97,18 +77,6 @@ export default function App() {
     setScope('all');
     setSearchRequest((value) => value + 1);
   };
-  const toastTimer = useRef<number | null>(null);
-
-  const notify = useCallback((msg: string) => {
-    setToast(msg);
-    if (toastTimer.current) window.clearTimeout(toastTimer.current);
-    toastTimer.current = window.setTimeout(() => setToast(null), 3200);
-  }, []);
-
-  useEffect(() => {
-    settingsRef.current = settings;
-  }, [settings]);
-
   useEffect(() => api.papers.onMetadataChange(({ id, patch }) => {
     if (!libraryLoaded.current) initialMetadata.current.set(id, { ...initialMetadata.current.get(id), ...patch });
     setPapers(previous => previous.map(paper => paper.id === id ? { ...paper, ...patch } : paper));
@@ -234,19 +202,35 @@ export default function App() {
   }, []);
 
   const handleImport = useCallback(
-    async (collectionIds?: string[]) => {
+    async (collectionIds?: string[], filePaths?: string[]) => {
       if (importing.current) return;
       importing.current = true;
       setBusy(true);
       try {
-        const paper = await api.papers.importFile(
-          collectionIds ?? (scope === 'all' || scope === 'unfiled' ? [] : [scope]),
+        const initialId = currentIdRef.current;
+        let opened = false;
+        const result = await api.papers.importFiles(
+          collectionIds ?? (scope === 'all' || scope === 'unfiled' ? [] : [scope]), filePaths,
+          paper => {
+            if (currentIdRef.current !== initialId) return;
+            opened = true;
+            setPapers(previous => [paper, ...previous.filter(item => item.id !== paper.id)]);
+            choosePaper(paper.id);
+          },
         );
-        if (paper) {
-          await refreshPapers();
-          choosePaper(paper.id);
-          notify('已导入');
+        if (!result) return;
+        if (result.firstId) {
+          const list = await refreshPapers();
+          if (!opened && currentIdRef.current === initialId && list.some(p => p.id === result.firstId))
+            choosePaper(result.firstId);
         }
+        const { imported, duplicates, repaired, failed, firstIssue } = result;
+        notify([
+          imported && `已导入 ${imported} 篇`,
+          duplicates && `已在书库 ${duplicates} 篇`,
+          repaired && `已恢复 ${repaired} 篇`,
+          failed && `失败 ${failed} 篇：${firstIssue}`,
+        ].filter(Boolean).join('，'));
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err));
       } finally {
@@ -254,164 +238,20 @@ export default function App() {
         setBusy(false);
       }
     },
-    [notify, refreshPapers, choosePaper, scope],
+    [notify, refreshPapers, choosePaper, currentIdRef, scope],
   );
   importRef.current = handleImport;
 
-  // 打开文献：加载 PDF + 重排块（无缓存则现场解析）
-  useEffect(() => {
-    let cancelled = false;
-
-    if (!currentId) {
-      const previous = docRef.current;
-      docRef.current = null;
-      if (previous) { releasePdfResources(previous); void previous.destroy().catch(() => {}); }
-      setAnalyzing(null);
-      setDoc(null);
-      setBlocks([]);
-      setNotes([]);
-      return;
-    }
-
-    void (async () => {
-      try {
-        if (docRef.current) {
-          const old = docRef.current;
-          docRef.current = null;
-          setDoc(null);
-          releasePdfResources(old);
-          void old.destroy().catch(() => {});
-        }
-
-        setBlocks([]);
-        const [storedBlocks, storedNotes] = await Promise.all([
-          api.blocks.list(currentId),
-          api.notes.list(currentId),
-        ]);
-        if (cancelled || currentIdRef.current !== currentId) return;
-        setNotes(storedNotes);
-        setBlocks(storedBlocks);
-        // Recording a visit must not delay cached text or PDF initialization.
-        void api.papers.opened(currentId).then(opened => {
-          if (!cancelled && currentIdRef.current === currentId) {
-            setPapers(previous => previous.map(paper => paper.id === currentId
-              ? { ...paper, lastReadAt: opened.lastReadAt, readingStatus: paper.readingStatus === 'unread' ? opened.readingStatus : paper.readingStatus }
-              : paper));
-          }
-        }).catch(error => {
-          if (!cancelled && currentIdRef.current === currentId) notify(`阅读记录保存失败：${error instanceof Error ? error.message : String(error)}`);
-        });
-
-        const pdf = await loadPdf(currentId);
-        if (cancelled || currentIdRef.current !== currentId) {
-          releasePdfResources(pdf);
-          void pdf.destroy().catch(() => {});
-          return;
-        }
-        docRef.current = pdf;
-        setDoc(pdf);
-        if (storedBlocks.length && storedBlocks.every((b) => b.analysisVersion === REFLOW_ENGINE_VERSION)) {
-          return;
-        }
-
-        setAnalyzing({ done: 0, total: pdf.numPages });
-        try {
-          const parsed = await analyzeDocument(pdf, currentId, {
-            ocrPage: recognizePage,
-            keepFigures: settingsRef.current?.reflow.keepFigures ?? true,
-            onProgress: (done, total) =>
-              !cancelled && currentIdRef.current === currentId && setAnalyzing({ done, total }),
-          });
-          if (cancelled || currentIdRef.current !== currentId) return;
-          const list = parsed.map((b) => ({ ...b, analysisVersion: REFLOW_ENGINE_VERSION }));
-          await api.blocks.save(currentId, list);
-          if (cancelled || currentIdRef.current !== currentId) return;
-          const [savedBlocks, refreshedNotes] = await Promise.all([
-            api.blocks.list(currentId),
-            api.notes.list(currentId),
-          ]);
-          if (cancelled || currentIdRef.current !== currentId) return;
-          setNotes(refreshedNotes);
-          setBlocks(savedBlocks);
-          setAnalysisRevision((v) => v + 1);
-          await api.papers.update(currentId, { pageCount: pdf.numPages });
-          setPapers((prev) => prev.map((p) => (p.id === currentId ? { ...p, pageCount: pdf.numPages } : p)));
-        } finally {
-          if (!cancelled && currentIdRef.current === currentId) setAnalyzing(null);
-        }
-      } catch (err) {
-        if (!cancelled && currentIdRef.current === currentId) setAnalyzing(null);
-        if (!cancelled && currentIdRef.current === currentId)
-          notify(err instanceof Error ? err.message : String(err));
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [currentId, notify]);
-
-  // 完整解析成功后原子替换，失败时保留上一版与笔记。
-  const reanalyze = useCallback(async () => {
-    const pdf = docRef.current;
-    if (!pdf || !currentId) return;
-    setAnalyzing({ done: 0, total: pdf.numPages });
-    try {
-      const parsed = await analyzeDocument(pdf, currentId, {
-        ocrPage: recognizePage,
-        keepFigures: settingsRef.current?.reflow.keepFigures ?? true,
-        onProgress: (done, total) => currentIdRef.current === currentId && setAnalyzing({ done, total }),
-      });
-      if (currentIdRef.current !== currentId) return;
-      const list = parsed.map((b) => ({ ...b, analysisVersion: REFLOW_ENGINE_VERSION }));
-      await api.blocks.save(currentId, list);
-      const [savedBlocks, refreshedNotes] = await Promise.all([
-        api.blocks.list(currentId),
-        api.notes.list(currentId),
-      ]);
-      if (currentIdRef.current !== currentId) return;
-      setNotes(refreshedNotes);
-      setBlocks(savedBlocks);
-      setAnalysisRevision((v) => v + 1);
-      notify(`已重新解析 ${list.length} 个段落`);
-    } catch (err) {
-      if (currentIdRef.current === currentId) notify(err instanceof Error ? err.message : String(err));
-    } finally {
-      if (currentIdRef.current === currentId) setAnalyzing(null);
-    }
-  }, [currentId, notify]);
-
   const onDrop = useCallback(
-    async (e: ReactDragEvent) => {
+    (e: ReactDragEvent) => {
       e.preventDefault();
-      const file = e.dataTransfer.files?.[0];
-      if (!file || importing.current) return;
-      if (document.querySelector('[aria-modal="true"]')) return;
-      let filePath = '';
-      try {
-        filePath = api.app.getPathForFile(file);
-      } catch {
-        filePath = '';
-      }
-      if (!filePath) return notify('无法获取文件路径，请用「导入 PDF」按钮');
-      importing.current = true;
-      setBusy(true);
-      try {
-        const paper = await api.papers.importPath(
-          filePath,
-          scope === 'all' || scope === 'unfiled' ? [] : [scope],
-        );
-        await refreshPapers();
-        choosePaper(paper.id);
-        notify('已导入');
-      } catch (err) {
-        notify(err instanceof Error ? err.message : String(err));
-      } finally {
-        importing.current = false;
-        setBusy(false);
-      }
+      if (!e.dataTransfer.files.length || importing.current || document.querySelector('[aria-modal="true"]')) return;
+      const paths = Array.from(e.dataTransfer.files, file => {
+        try { return api.app.getPathForFile(file); } catch { return ''; }
+      });
+      void handleImport(undefined, paths);
     },
-    [notify, refreshPapers, choosePaper, scope],
+    [handleImport],
   );
 
   const savePaper = async (id: string, patch: Partial<Paper>) => {
@@ -425,20 +265,13 @@ export default function App() {
     try {
       if (wasCurrent) {
         // Invalidate in-flight parsing before deleting the record it would save into.
-        choosePaper(null);
-        setBlocks([]);
-        setNotes([]);
-        setAnalyzing(null);
-        setDoc(null);
-        const previous = docRef.current;
-        docRef.current = null;
-        if (previous) { releasePdfResources(previous); await previous.destroy(); }
+        await choosePaper(null);
       }
       await api.papers.remove(paper.id);
       setPapers((previous) => previous.filter((entry) => entry.id !== paper.id));
       notify('文献已删除');
     } catch (error) {
-      if (wasCurrent) choosePaper(paper.id);
+      if (wasCurrent && !currentIdRef.current) choosePaper(paper.id);
       throw error;
     }
   };
@@ -449,6 +282,17 @@ export default function App() {
     if (request.paperId !== currentIdRef.current) return;
     setChatRequest(request); setPanelTab('ai'); setPanelOpen(true);
   }, []);
+  const readerAI = useMemo(() => current ? { paper: current, blocks, onRequest: openChat, onError: notify } : null,
+    [current, blocks, openChat, notify]);
+  const updateBlock = useCallback((block: Block) => {
+    if (currentIdRef.current !== block.paperId) return;
+    setBlocks(previous => previous.map(item =>
+      item.id === block.id && item.page === block.page && item.text === block.text &&
+      JSON.stringify(item.crop) === JSON.stringify(block.crop) ? block : item));
+  }, [currentIdRef, setBlocks]);
+  const addNote = useCallback((note: Note) => {
+    if (currentIdRef.current === note.paperId) setNotes(previous => [...previous, note]);
+  }, [currentIdRef, setNotes]);
   const handleChatRequest = useCallback((id: string) => setChatRequest(value => value?.id === id ? null : value), []);
   const jumpToReference = (reference: PaperReference) => {
     const normalized = (text: string) => text.replace(/\s+/g, ' ').trim();
@@ -457,9 +301,7 @@ export default function App() {
       && (normalized(block.text).includes(text) || text.includes(normalized(block.text)) && normalized(block.text).length > 20));
     const regions = reference.crop ? blocks.filter(block => block.page === reference.page && block.crop?.every((value, index) => Math.abs(value - reference.crop![index]) < 1)) : [];
     const exact = regions.length === 1 ? regions[0] : candidates.length === 1 ? candidates[0] : null;
-    if (mode === 'reflow' && exact && !isReadingContent(exact)) { openOriginalPage(reference.page); return; }
-    const element = mode === 'reflow' && exact ? document.getElementById(`blk-${exact.id}`) : null;
-    (element ?? document.querySelector(`.reader-scroll [data-page="${reference.page}"]`))?.scrollIntoView({ block: 'center' });
+    reader.current?.jumpTo(reference.page, exact?.id, !!exact && !isReadingContent(exact));
   };
   const settingsRevision = useRef(0);
 
@@ -484,7 +326,7 @@ export default function App() {
   }, [notify]);
 
   return (
-    <ReaderAIContext.Provider value={current ? { paper: current, blocks, onRequest: openChat, onError: notify } : null}>
+    <ReaderAIContext.Provider value={readerAI}>
     <div
       className={`app${panelOpen && current ? '' : ' panel-collapsed'}${sidebarVisible ? '' : ' rail-collapsed'}${current ? '' : ' library-view'}${panelTab === 'ai' ? ' ai-panel-active' : ''}`}
       style={panelTab === 'ai' ? { '--panel': `${visibleChatWidth}px` } as React.CSSProperties : undefined}
@@ -516,16 +358,14 @@ export default function App() {
 
       {current ? (
         <Reader
-          key={`${current.id}:${analysisRevision}`}
+          key={`${current.id}:${readerRevision}`}
           paper={current}
           doc={doc}
           blocks={blocks}
           notes={notes}
           settings={settings!}
           analyzing={analyzing}
-          mode={mode}
-          onModeChange={setMode}
-          onOpenOriginalPage={openOriginalPage}
+          ref={reader}
           onReadingChange={changeReading}
           onBack={() => choosePaper(null)}
           onOpenTranslationSettings={() => { setSettingsSection('translation'); setSettingsOpen(true); }}
@@ -538,21 +378,8 @@ export default function App() {
             }
           }}
           onReanalyze={reanalyze}
-          onBlockUpdated={(block) =>
-            setBlocks((prev) =>
-              prev.map((b) =>
-                b.id === block.id &&
-                b.page === block.page &&
-                b.text === block.text &&
-                JSON.stringify(b.crop) === JSON.stringify(block.crop)
-                  ? block
-                  : b,
-              ),
-            )
-          }
-          onNoteCreated={(n) => {
-            if (currentIdRef.current === n.paperId) setNotes((prev) => [...prev, n]);
-          }}
+          onBlockUpdated={updateBlock}
+          onNoteCreated={addNote}
           onToast={notify}
         />
       ) : (
@@ -600,22 +427,15 @@ export default function App() {
             onRequestHandled={handleChatRequest} onJump={jumpToReference} onError={notify}
             onSaveNote={async text => {
               const note = await api.notes.create({ paperId: current.id, body: text, kind: 'note', color: 'blue' });
-              if (currentIdRef.current === current.id) setNotes(previous => [...previous, note]);
+              addNote(note);
               notify('已保存到笔记');
             }} />}
           notes={notes}
           blocks={blocks}
-          onJump={(blockId) => {
-            const block = blocks.find((item) => item.id === blockId);
-            if (block && mode === 'reflow' && !isReadingContent(block)) { openOriginalPage(block.page); return; }
-            if (mode === 'faithful') {
-              if (block)
-                document
-                  .querySelector(`.reader-scroll [data-page="${block.page}"]`)
-                  ?.scrollIntoView({ block: 'start' });
-            } else {
-              document.getElementById(`blk-${blockId}`)?.scrollIntoView({ block: 'center' });
-            }
+          onJump={(blockId, page) => {
+            const block = blocks.find(item => item.id === blockId);
+            if (block) reader.current?.jumpTo(block.page, block.id, !isReadingContent(block));
+            else if (page) reader.current?.jumpTo(page);
           }}
           onUpdate={async (id, patch) => {
             const next = await api.notes.update(id, patch);

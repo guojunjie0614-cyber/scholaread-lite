@@ -8,7 +8,11 @@ export interface Rect {
   y1: number;
 }
 
+export const xOverlap = (a: Pick<Rect, 'x0' | 'x1'>, b: Pick<Rect, 'x0' | 'x1'>) => Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0));
+
 export interface PageRegion extends Rect {
+  /** When alignment confirms a grid, retain native cells and the caption below it. */
+  grid?: { text: string; caption: Rect };
   kind: 'figure' | 'table';
   parts: number;
   rules: {
@@ -36,12 +40,15 @@ export function multiplyMatrices(m: number[], n: number[]): Matrix {
 }
 
 export function transformRect(m: number[], x0: number, y0: number, x1: number, y1: number): Rect {
-  const points = [[x0, y0], [x1, y0], [x0, y1], [x1, y1]].map(([x, y]) => [x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5]]);
+  // An affine projection reaches each extremum at one of the four corners.
+  // Min/max the independent x and y contributions without allocating point arrays.
+  const ax = x0 * m[0], bx = x1 * m[0], cx = y0 * m[2], dx = y1 * m[2];
+  const ay = x0 * m[1], by = x1 * m[1], cy = y0 * m[3], dy = y1 * m[3];
   return {
-    x0: Math.min(...points.map(p => p[0])),
-    y0: Math.min(...points.map(p => p[1])),
-    x1: Math.max(...points.map(p => p[0])),
-    y1: Math.max(...points.map(p => p[1]))
+    x0: Math.min(ax, bx) + Math.min(cx, dx) + m[4],
+    y0: Math.min(ay, by) + Math.min(cy, dy) + m[5],
+    x1: Math.max(ax, bx) + Math.max(cx, dx) + m[4],
+    y1: Math.max(ay, by) + Math.max(cy, dy) + m[5],
   };
 }
 

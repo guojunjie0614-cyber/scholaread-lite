@@ -1,60 +1,30 @@
 import { spawn } from 'node:child_process';
-import { createConnection } from 'node:net';
-import process from 'node:process';
+import { once } from 'node:events';
+import electron from 'electron';
+import { createServer } from 'vite';
+import { DEV_ORIGIN } from '../electron/dev-server.ts';
 
-const VITE_PORT = 5273;
-const devUrl = `http://localhost:${VITE_PORT}`;
+// Own the listener: a TCP probe can mistake another process for our renderer.
+const server = await createServer();
+try {
+  await server.listen();
+  if (!server.resolvedUrls?.local.includes(DEV_ORIGIN + '/')) {
+    throw new Error('Vite did not bind the expected development origin.');
+  }
+  server.printUrls();
+  await import('./build-main.mjs');
 
-const vite = spawn('npx', ['vite', '--port', String(VITE_PORT), '--strictPort'], {
-  stdio: 'inherit',
-  env: { ...process.env, FORCE_COLOR: '1' },
-});
-
-function waitForPort(port, timeoutMs = 30_000) {
-  const started = Date.now();
-  return new Promise((resolve, reject) => {
-    const attempt = () => {
-      const socket = createConnection({ port, host: '127.0.0.1' });
-      socket.once('connect', () => {
-        socket.destroy();
-        resolve();
-      });
-      socket.once('error', () => {
-        socket.destroy();
-        if (Date.now() - started > timeoutMs) reject(new Error('vite 启动超时'));
-        else setTimeout(attempt, 200);
-      });
-    };
-    attempt();
-  });
+  const env = { ...process.env, NODE_ENV: 'development', VITE_DEV_SERVER_URL: DEV_ORIGIN };
+  delete env.ELECTRON_RUN_AS_NODE;
+  const child = spawn(electron, ['.'], { stdio: 'inherit', env });
+  const stop = () => child.kill('SIGTERM');
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  const [code] = await once(child, 'exit');
+  process.exitCode = code ?? 1;
+} finally {
+  await server.close();
 }
-
-let electron;
-
-async function main() {
-  await waitForPort(VITE_PORT);
-  const childEnv = { ...process.env, VITE_DEV_SERVER_URL: devUrl, NODE_ENV: 'development' };
-  // 某些环境（含沙箱/CI）会预设 ELECTRON_RUN_AS_NODE=1，会让 Electron 退化成纯 Node，
-  // 必须剔除，否则主进程拿不到 app/BrowserWindow。
-  delete childEnv.ELECTRON_RUN_AS_NODE;
-
-  electron = spawn('npx', ['electron', '.'], { stdio: 'inherit', env: childEnv });
-  electron.on('exit', () => {
-    vite.kill('SIGTERM');
-    process.exit(0);
-  });
-}
-
-const shutdown = () => {
-  electron?.kill('SIGTERM');
-  vite.kill('SIGTERM');
-  process.exit(0);
-};
-
-process.on('SIGINT', shutdown);
-process.on('SIGTERM', shutdown);
-
-main().catch((err) => {
-  console.error(err);
-  shutdown();
-});
+// An early renderer close can leave Vite's in-flight scanner with a late
+// file watcher. The server has been closed; preserve the desktop exit code.
+process.exit();

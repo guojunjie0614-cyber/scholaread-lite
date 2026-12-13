@@ -1,6 +1,5 @@
 {
-  "description": "Fixed real-paper reflow acceptance corpus. PDFs stay in the local ScholarLite library (not committed). 'dev' papers were used while fixing the engine; 'holdout' papers were only checked, never tuned against; 'regression' papers are earlier tuning samples guarded against backsliding. Labels are ground truth read from the raw PDF.js text layer (independent of the reflow engine), excluding prose mentions such as 'Fig. 6 shows'.",
-  "libraryDir": "~/Library/Application Support/ScholarLite/library",
+  "description": "Fixed real-paper reflow acceptance corpus. Supply a directory containing the listed files via --library. PDFs are not committed. 'dev' papers were used while fixing the engine; 'holdout' papers were only checked, never tuned against; 'regression' papers are earlier tuning samples guarded against backsliding. Labels are ground truth read from the raw PDF.js text layer (independent of the reflow engine), excluding prose mentions such as 'Fig. 6 shows'.",
   "papers": [
     {
       "id": "59cd4be8", "file": "07d4f6b5-2dec-476d-a7e1-d4c4ca984feb.pdf", "role": "dev", "category": "中文硕士论文 (Word, Cambria Math, 图 X-Y)",

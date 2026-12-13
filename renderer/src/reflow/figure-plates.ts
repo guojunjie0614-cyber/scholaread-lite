@@ -1,6 +1,6 @@
 import { parseCaption, isProseCaptionReference, isWrappedProseMention } from './captions';
 import { unionRects, type Drawing, type PageRegion, type Rect } from './regions';
-import type { RawItem } from './analyze';
+import type { RawItem } from './text-layout';
 import type { TextRun } from '@shared/types';
 import { linesTextRuns } from './inline-text';
 

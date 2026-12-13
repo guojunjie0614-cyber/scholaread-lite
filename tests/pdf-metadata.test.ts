@@ -67,6 +67,35 @@ test('extracts the embedded title and authors for new imports', () => {
   assert.equal(metadata.venue, 'IEEE Journal');
 });
 
+test('an explicit template title can use a centered CJK heading without guessing authors', () => {
+  const line = (value: string, y: number) => [...value].flatMap((str, index) =>
+    [0, .21, .42].map(offset => ({
+      str, y, x: (600 - value.length * 14) / 2 + index * 14 + offset,
+      h: 14, w: 14, font: 'song', bold: false,
+    })));
+  const rows = [line('中文文本纠错任务', 92), line('模型性能评估', 108)];
+  const paper = source({
+    info: { Title: ' untitled ', Author: 'anonymous' }, firstPage: ['摘 摘 摘 要 要 要'],
+    titleArea: { rows, width: 600, height: 840 },
+  });
+  const metadata = inferPdfMetadata(paper);
+  assert.equal(metadata.title, '中文文本纠错任务模型性能评估');
+  assert.deepEqual(metadata.authors, ['anonymous']);
+  assert.equal(inferPdfMetadata({ ...paper, xmp: { 'dc:title': 'Published title' } }).title, 'Published title');
+  assert.equal(inferPdfMetadata({ ...paper, info: { Title: 'Untitled Study' } }).title, 'Untitled Study');
+  assert.equal(inferPdfMetadata({ ...paper, info: {} }).title, undefined);
+  assert.equal(inferPdfMetadata({ ...paper, firstPage: [] }).title, 'untitled');
+  for (const uncertain of [
+    rows[0].map(g => ({ ...g, x: g.x - 120 })),
+    rows[0].filter((_, i) => i % 3 === 0),
+    line('不可识别的�标题文字', 92),
+  ]) {
+    assert.equal(inferPdfMetadata({ ...paper,
+      titleArea: { rows: [uncertain], width: 600, height: 840 },
+    }).title, 'untitled');
+  }
+});
+
 test('conference headers and structured descriptions identify venues without guessing from titles', () => {
   assert.equal(displayVenue(inferPdfMetadata(source({ headers: ['ISSCC 2025 / SESSION 14 / COMPUTE-IN-MEMORY / 14.5'] })).venue),
     'IEEE International Solid-State Circuits Conference (ISSCC)');

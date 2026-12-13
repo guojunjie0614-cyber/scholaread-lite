@@ -94,13 +94,18 @@ async function awaitRender(task: RenderTask, signal: AbortSignal) {
   checkAbort(signal);
 }
 
-export async function loadPdf(paperId: string): Promise<PDFDocumentProxy> {
-  return pdfjs.getDocument({
+export async function loadPdf(paperId: string, signal?: AbortSignal): Promise<PDFDocumentProxy> {
+  signal?.throwIfAborted();
+  const task = pdfjs.getDocument({
     url: `slite://paper/${paperId}`,
     isEvalSupported: false,
     fontExtraProperties: true,
     useSystemFonts: true,
-  }).promise;
+  });
+  const cancel = () => { void task.destroy().catch(() => {}); };
+  signal?.addEventListener('abort', cancel, { once: true });
+  try { return await task.promise; }
+  finally { signal?.removeEventListener('abort', cancel); }
 }
 
 export async function renderPageToCanvas(

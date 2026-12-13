@@ -11,7 +11,6 @@ import DesktopMenu from '@/components/DesktopMenu';
 import { IconChevronDown, IconPlus, IconClose, IconMore, IconBook, IconRefresh, IconTrash, IconEdit } from '@/components/icons';
 import './chat.css';
 
-const chat = api.chat;
 const uid = () => crypto.randomUUID();
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error)).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
 const effortLabels: Record<string, string> = { none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh', max: 'Max', ultra: 'Ultra' };
@@ -34,6 +33,7 @@ export interface ChatPanelProps {
 }
 
 export function ChatPanel({ paper, request, onRequestHandled, onJump, onSaveNote, onError }: ChatPanelProps) {
+  const chat = api.chat;
   const [providers, setProviders] = useState<AgentInfo[]>([]);
   const [providerId, setProviderId] = useState<AgentId>('codex');
   const [model, setModel] = useState('');
@@ -67,6 +67,7 @@ export function ChatPanel({ paper, request, onRequestHandled, onJump, onSaveNote
   const follow = useRef(true);
   const rememberedScrollTop = useRef(0);
   const operation = useRef(0);
+  const catalogRequest = useRef(0);
   const resolvedModelPaper = useRef('');
   const configProvider = providers.find(item => item.id === configProviderId);
   const selectedProvider = providers.find(item => item.id === providerId);
@@ -86,12 +87,14 @@ export function ChatPanel({ paper, request, onRequestHandled, onJump, onSaveNote
     saveSelection(next.conversation.paperId, next.conversation.id); follow.current = true;
   }, []);
   const refreshCatalog = useCallback(async (refresh = false) => {
-    const id = paper.id; setCatalogLoading(true);
+    const id = paper.id, request = ++catalogRequest.current;
+    const current = () => paperRef.current === id && catalogRequest.current === request;
+    setCatalogLoading(true);
     try {
       const next = await chat.catalog(refresh);
-      if (paperRef.current === id) setCatalog(next);
-    } catch (reason) { if (paperRef.current === id) report(reason); }
-    finally { if (paperRef.current === id) setCatalogLoading(false); }
+      if (current()) setCatalog(next);
+    } catch (reason) { if (current()) report(reason); }
+    finally { if (current()) setCatalogLoading(false); }
   }, [paper.id, report]);
 
   // This effect runs before the paper-load effect: an old draft never lands in the new paper.

@@ -1,4 +1,5 @@
 import { BrowserWindow, dialog, ipcMain } from 'electron';
+import { watchImportOwner } from './import-owner.js';
 import { discoverLibraries, importDiscoveredLibraries, importLibrary } from './library-import.js';
 import type { LibraryImportSource } from '../shared/types.js';
 
@@ -23,20 +24,14 @@ export function registerLibraryImportIpc(services = { discoverLibraries, importD
     if (running) throw new Error('已有文献库正在导入，请等待完成或先停止');
     const controller = new AbortController();
     running = { senderId: event.sender.id, controller };
-    const abort = () => controller.abort();
-    const navigate = (_event: unknown, _url: string, _inPlace: boolean, main: boolean) => { if (main) abort(); };
-    event.sender.once('destroyed', abort);
-    event.sender.once('render-process-gone', abort);
-    event.sender.on('did-start-navigation', navigate);
+    const dispose = watchImportOwner(event.sender, controller);
     try {
       return await operation({
         signal: controller.signal,
         onProgress: value => { if (!event.sender.isDestroyed()) event.sender.send('libraryImport:progress', value); },
       });
     } finally {
-      event.sender.removeListener('destroyed', abort);
-      event.sender.removeListener('render-process-gone', abort);
-      event.sender.removeListener('did-start-navigation', navigate);
+      dispose();
       running = undefined;
     }
   };

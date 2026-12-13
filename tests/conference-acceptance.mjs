@@ -1,24 +1,22 @@
 /**
  * Read-only acceptance for the supplied ISSCC figure-plate paper and IoTJ baseline.
- * node tests/conference-acceptance.mjs [isscc.pdf] [iotj.pdf] [iotj-before.json] [output-dir]
+ * npm run test:conference -- isscc.pdf iotj.pdf iotj-before.json new-output-dir
  * Requires the two local PDFs and the pre-change baseline; never opens the library database.
  */
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
-import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { build } from 'esbuild';
+import { loadModule } from '../scripts/lib/load-module.mjs';
 import { createCanvas } from '@napi-rs/canvas';
 import { getDocument, OPS, Util } from 'pdfjs-dist/legacy/build/pdf.mjs';
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const library = path.join(os.homedir(), 'Library/Application Support/ScholarLite/library');
-const conferencePath = process.argv[2] || path.join(library, 'd8971977-444b-49c7-9f22-3deac69b801b.pdf');
-const iotjPath = process.argv[3] || path.join(library, '24d0b647-4e0e-47ad-a468-fb21b6418dd6.pdf');
-const baselinePath = process.argv[4] || path.join(root, '.validation/conference-implementation/iotj-before.json');
-const output = process.argv[5] || path.join(root, '.validation/conference-implementation/acceptance');
-const temporary = await fs.mkdtemp(path.join(os.tmpdir(), 'scholarlite-conference-test-'));
+const [conferencePath, iotjPath, baselinePath, output, ...extra] = process.argv.slice(2);
+if (!conferencePath || !iotjPath || !baselinePath || !output || extra.length) {
+  console.error('Usage: npm run test:conference -- isscc.pdf iotj.pdf iotj-before.json new-output-dir');
+  process.exit(2);
+}
+await Promise.all([conferencePath, iotjPath, baselinePath].map(file => fs.access(file)));
+const { analyzeDocument } = await loadModule('renderer/src/reflow/analyze.ts');
 const checks = [];
 const documents = [];
 function check(name, test) {
@@ -108,18 +106,12 @@ function canonicalBlocks(blocks) {
 }
 
 try {
-  await fs.mkdir(output, { recursive: true });
-  await build({ entryPoints: [path.join(root, 'renderer/src/reflow/analyze.ts')], bundle: true,
-    platform: 'node', format: 'esm', outfile: path.join(temporary, 'analyze.mjs'),
-    plugins: [{ name: 'pdfjs-node', setup(builder) {
-      builder.onResolve({ filter: /^pdfjs-dist$/ }, () => ({ path: path.join(root, 'node_modules/pdfjs-dist/legacy/build/pdf.mjs'), external: true }));
-    } }],
-  });
-  const { analyzeDocument } = await import(pathToFileURL(path.join(temporary, 'analyze.mjs')));
+  await fs.mkdir(path.dirname(output), { recursive: true });
+  await fs.mkdir(output);
   const open = async (file) => {
-    const pdf = await getDocument({ data: new Uint8Array(await fs.readFile(file)), useSystemFonts: true }).promise;
-    documents.push(pdf);
-    return pdf;
+    const task = getDocument({ data: new Uint8Array(await fs.readFile(file)), isEvalSupported: false, useSystemFonts: true, fontExtraProperties: true });
+    documents.push(task);
+    return task.promise;
   };
   const conference = await open(conferencePath);
   const result = await analyzeDocument(conference, 'conference', { keepFigures: true });
@@ -245,6 +237,5 @@ try {
   console.log(`Saved ${output}`);
   if (!report.passed) process.exitCode = 1;
 } finally {
-  await Promise.all(documents.map((pdf) => pdf.destroy()));
-  await fs.rm(temporary, { recursive: true, force: true });
+  await Promise.all(documents.map(task => task.destroy()));
 }

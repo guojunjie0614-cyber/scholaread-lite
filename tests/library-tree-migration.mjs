@@ -4,8 +4,9 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { pathToFileURL } from 'node:url';
 import { build } from 'esbuild';
+import { createRequire } from 'node:module';
+import { buildPdfWorker, pdfDocument } from './fixtures/pdf.mjs';
 const project=process.cwd(), tmp=await fs.mkdtemp(path.join(os.tmpdir(),'scholarlite-tree-'));
 const profile=path.join(tmp,'app'), home=path.join(tmp,'home'), sourceRoot=path.join(home,'Zotero');
 let db,source;
@@ -26,15 +27,16 @@ try {
     INSERT INTO collections VALUES(1,'Topics',NULL,1,'TOP'),(2,'A / B',1,1,'CHILD'),(3,'Methods',2,1,'LEAF'),(4,'Deleted',NULL,1,'DELETED'),(5,'Deleted child',4,1,'DELETEDCHILD');
     INSERT INTO deletedCollections VALUES(4); INSERT INTO collectionItems VALUES(1,3),(1,4),(1,5);
     INSERT INTO itemAttachments VALUES(2,1,'storage:paper.pdf','application/pdf'),(3,1,'storage:paper.pdf','application/pdf'),(4,1,'storage:paper.pdf','application/pdf');`);
-  for(const key of ['A','B','C']) { await fs.mkdir(path.join(sourceRoot,'storage',key),{recursive:true}); await fs.writeFile(path.join(sourceRoot,'storage',key,'paper.pdf'),'%PDF-1.7\nfixture'); }
+  for(const key of ['A','B','C']) { await fs.mkdir(path.join(sourceRoot,'storage',key),{recursive:true}); await fs.writeFile(path.join(sourceRoot,'storage',key,'paper.pdf'),pdfDocument('fixture')); }
   const fakeProfile=path.join(home,'Library/Application Support/Zotero/Profiles/default'); await fs.mkdir(fakeProfile,{recursive:true});
   await fs.writeFile(path.join(fakeProfile,'prefs.js'),`user_pref("extensions.zotero.useDataDir", false);\nuser_pref("extensions.zotero.baseAttachmentPath", ${JSON.stringify(path.join(sourceRoot,'storage','A'))});`);
-  const outfile=path.join(tmp,'bundle.mjs');
-  await build({stdin:{contents:"export {db,papers,collections,notes,progress} from './electron/db.ts'; export * from './electron/library-import.ts'; export * from './electron/library-import-migration.ts'; export * from './renderer/src/lib/library.ts';",resolveDir:project},bundle:true,platform:'node',format:'esm',outfile,plugins:[{name:'isolated',setup(b){
+  const outfile=path.join(tmp,'bundle.cjs');
+  await build({stdin:{contents:"export {db,papers,collections,notes,progress} from './electron/db.ts'; export * from './electron/library-import.ts'; export * from './electron/library-import-migration.ts'; export * from './renderer/src/lib/library.ts';",resolveDir:project},bundle:true,platform:'node',format:'cjs',outfile,plugins:[{name:'isolated',setup(b){
     b.onResolve({filter:/^(electron|node:os)$/},args=>({path:args.path,namespace:'fixture'}));
     b.onLoad({filter:/.*/,namespace:'fixture'},args=>({loader:'js',contents:args.path==='electron'?`export const app={getPath:()=>${JSON.stringify(profile)},getAppPath:()=>${JSON.stringify(project)}};`:`export default {homedir:()=>${JSON.stringify(home)}};`}));
   }}]});
-  const m=await import(pathToFileURL(outfile)); ({db}=m);
+  await buildPdfWorker(tmp, project);
+  const m=createRequire(import.meta.url)(outfile); ({db}=m);
   const sourceId='zotero:'+await fs.realpath(sourceRoot);
   const legacyRoot=m.collections.create('Zotero');
   const flat=m.collections.create('Topics / A / B / Methods',legacyRoot.id);
@@ -69,6 +71,18 @@ try {
   m.collections.update(child.id,{name:'User name',parentId:local.id});
   assert.equal(m.collectionLabel(leaf.id,m.collections.list()),'My local category / User name / Methods');
   m.collections.removePapers([a.id],local.id); assert.deepEqual(m.papers.get(a.id).collectionIds,[]);
+  // Missing legacy files have no trusted fingerprint. Do not infer identity
+  // from a Zotero key, or move annotations to a potentially different PDF.
+  const unknown = await m.importLibrary('zotero',sourceRoot);
+  assert.deepEqual([unknown.imported, unknown.failed], [0,3]);
+  assert(unknown.issues.every(text => text.includes('无法核对历史文件')));
+  assert.equal(m.notes.list(a.id)[0].body,'Keep my note');
+  assert.equal(m.progress.get(a.id).page,3);
+  assert.deepEqual(await fs.readdir(path.join(profile,'library')), []);
+  // A user-restored backup can seed repair evidence for future imports.
+  for(const paper of [a,b,c]) await fs.writeFile(path.join(profile,'library',paper.fileName),pdfDocument('fixture'));
+  assert.equal((await m.importLibrary('zotero',sourceRoot)).skipped,3);
+  for(const paper of [a,b,c]) await fs.unlink(path.join(profile,'library',paper.fileName));
   // Repair a missing file without restoring any source classifications.
   const repair=await m.importLibrary('zotero',sourceRoot); assert.equal(repair.imported,3);
   assert.deepEqual(m.papers.get(a.id).collectionIds,[]); assert.deepEqual(m.papers.get(c.id).collectionIds,[local.id]);

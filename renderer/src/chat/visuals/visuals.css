@@ -43,8 +43,6 @@
 .iui-card > :is(.iui-title-sm, .iui-title-md):first-child, .iui-card > .iui-row:first-child :is(.iui-title-sm, .iui-title-md) { font-size: 14px; line-height: 20px; font-weight: 560; }
 .iui-card > :is(.iui-title-sm, .iui-title-md):first-child + :is(.iui-caption, .iui-text), .iui-card > .iui-row:first-child :is(.iui-title-sm, .iui-title-md) + :is(.iui-caption, .iui-text) { margin-top: 2px; color: var(--iui-muted); font-size: 13px; line-height: 18px; }
 .iui-divider { width: 100%; height: 0; margin: 4px 0; border: 0; border-top: 1px solid var(--iui-border); }
-.iui-form { display: flex; flex-direction: column; gap: var(--iui-field-gap); min-width: 0; }
-.iui-form > .iui-row:last-child:has(> .iui-button), .iui-form > .iui-button:last-child { margin-top: calc(var(--iui-action-gap) - var(--iui-field-gap)); }
 
 /* Text */
 .iui-title { color: var(--iui-ink); font-weight: 640; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
@@ -70,9 +68,6 @@
 .iui-label { color: var(--iui-ink); font-size: 14px; line-height: 1.4; font-weight: 560; }
 .iui-code { padding: 1px 5px; border-radius: 5px; background: var(--iui-surface); font-family: var(--iui-mono); font-size: 0.88em; }
 .iui-code-block { margin: 0; padding: 14px 16px; overflow-x: auto; border-radius: var(--iui-radius-md); background: var(--iui-surface); font: 13px/1.6 var(--iui-mono); }
-.iui-link { color: inherit; text-decoration: underline; text-decoration-color: var(--iui-border-strong); text-underline-offset: 3px; }
-.iui-link:hover { text-decoration-color: currentColor; }
-.iui-link-arrow { display: inline; width: 0.85em; height: 0.85em; margin-left: 2px; vertical-align: -0.05em; }
 .iui-badge { display: inline-flex; align-items: center; align-self: flex-start; gap: 5px; width: fit-content; max-width: 100%; min-height: 26px; padding: 3px 10px; border-radius: 999px; background: var(--iui-badge-neutral-soft); color: var(--iui-ink); font-size: 13px; line-height: 18px; font-weight: 560; white-space: nowrap; }
 .iui-badge > svg { flex: none; margin-left: -2px; }
 .iui-row > .iui-badge { align-self: center; flex: none; }
@@ -83,7 +78,6 @@
 .iui-badge-danger { background: var(--iui-badge-danger-soft); color: var(--iui-badge-danger); }
 .iui-badge-purple { background: var(--iui-badge-purple-soft); color: var(--iui-badge-purple); }
 .iui-badge-pink { background: var(--iui-badge-pink-soft); color: var(--iui-badge-pink); }
-.iui-icon { display: inline-flex; align-items: center; justify-content: center; flex: none; line-height: 0; }
 
 /* Lists: dots, ink number circles, or a text lane (times); timeline joins them. */
 .iui-list { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; }

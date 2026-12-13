@@ -9,7 +9,7 @@ import { useContentTransition } from '@/lib/motion';
 interface Props {
   notes: Note[];
   blocks: Block[];
-  onJump: (blockId: string) => void;
+  onJump: (blockId: string | null, page?: number | null) => void;
   onUpdate: (id: string, patch: Partial<Note>) => void | Promise<void>;
   onRemove: (id: string) => void | Promise<void>;
   open?: boolean;
@@ -32,6 +32,7 @@ export function NotesPanel({ notes, blocks, onJump, onUpdate, onRemove, open = t
   const outlineLevel = Math.min(...outline.map(block => Number(block.kind[1])));
   const [activeHeading, setActiveHeading] = useState<string | null>(null);
   useEffect(() => {
+    if (!open || tab !== 'outline' || !outline.length) return;
     const root = document.querySelector<HTMLElement>('.reader-scroll');
     if (!root) return;
     let frame = 0;
@@ -56,7 +57,7 @@ export function NotesPanel({ notes, blocks, onJump, onUpdate, onRemove, open = t
     observer.observe(root, { childList: true, subtree: true });
     update();
     return () => { root.removeEventListener('scroll', schedule); window.removeEventListener('resize', schedule); observer.disconnect(); cancelAnimationFrame(frame); };
-  }, [outline]);
+  }, [outline, open, tab]);
   const perform = async (operation: () => void | Promise<void>, done?: () => void) => {
     if (busy) return;
     setBusy(true); setError('');
@@ -88,11 +89,11 @@ export function NotesPanel({ notes, blocks, onJump, onUpdate, onRemove, open = t
         <IconNote width={25} height={25} aria-hidden="true" /><h3>暂无笔记</h3><p>选中正文，添加高亮或笔记。</p>
       </div> : notes.map(note => <article className="note-item" key={note.id} data-note-id={note.id}>
         <div className="note-location"><span className={`dot ${note.color}`} aria-hidden="true" />
-          <button disabled={!note.blockId} onClick={() => note.blockId && onJump(note.blockId)} title="跳转到原文">
+          <button disabled={!note.blockId && !note.page} onClick={() => onJump(note.blockId, note.page)} title="跳转到原文">
             {note.page != null ? `第 ${note.page} 页` : '文献笔记'}
           </button><time dateTime={note.createdAt}>{note.createdAt.slice(5, 10).replace('-', '/')}</time>
         </div>
-        {note.quote && <button className="note-quote" disabled={!note.blockId} onClick={() => note.blockId && onJump(note.blockId)} title="跳转到这段原文">{note.quote}</button>}
+        {note.quote && <button className="note-quote" disabled={!note.blockId && !note.page} onClick={() => onJump(note.blockId, note.page)} title="跳转到这段原文">{note.quote}</button>}
         {editing === note.id ? <div className="note-editor">
           <textarea autoFocus aria-label="编辑批注" value={draft} disabled={busy} placeholder="写下你的想法…" onChange={e => setDraft(e.target.value)}
             onKeyDown={e => {

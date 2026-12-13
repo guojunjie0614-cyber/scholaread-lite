@@ -1,7 +1,13 @@
 import { z } from 'zod';
-import type { ProviderConfig, ProviderModel } from '../shared/types.js';
+import type { ProviderConfig, ProviderLookupConfig, ProviderModel } from '../shared/types.js';
 import { modelReasoningLevels } from '../shared/model-reasoning.js';
 import { appFetch } from './http.js';
+import { PROVIDER_URLS } from '../shared/provider-endpoints.js';
+import {
+  checkedKey, magpieBaseUrl, ollamaBaseUrl, openaiCompatibleBaseCandidates, pinProbedBaseUrl, requestUrl, safeProviderError,
+} from './provider-url.js';
+
+export { magpieBaseUrl, ollamaBaseUrl, openaiCompatibleBaseUrl } from './provider-url.js';
 
 const MagpieModelEntrySchema = z.object({
   id: z.string().optional(),
@@ -46,104 +52,13 @@ const ProviderErrorSchema = z.object({
   detail: z.string().optional(),
 }).passthrough();
 
-export const MAGPIE_BASE_URL = 'http://127.0.0.1:3425/v1';
-export const OLLAMA_BASE_URL = 'http://127.0.0.1:11434';
 const modelCatalogues = new Map<string, ProviderModel[]>();
-const probedBaseUrls = new Map<string, string>();
-const ENDPOINT_SUFFIX_RE = /(?:\/chat\/completions|\/completions|\/responses|\/models)+$/i;
-const OLLAMA_SUFFIX_RE = /(?:\/api\/chat|\/api\/tags|\/v1\/chat\/completions|\/v1\/models|\/models|\/v1)+$/i;
-
-function isLoopbackHost(hostname: string): boolean {
-  const clean = hostname.toLowerCase();
-  return clean === '127.0.0.1' || clean === 'localhost' || clean === '::1' || clean === '[::1]' ||
-    clean.endsWith('.localhost') || clean.endsWith('.local');
-}
-
-function parseCleanHttpUrl(raw: string, fallback: string, displayLabel: string): URL {
-  let url: URL;
-  try {
-    url = new URL((raw.trim() || fallback).trim());
-  } catch {
-    throw new Error(`请输入有效的 ${displayLabel}地址，例如 ${fallback}`);
-  }
-  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
-    throw new Error(`${displayLabel}地址必须是无账号、查询参数和片段的 HTTP(S) 地址`);
-  }
-  return url;
-}
-
-export function magpieBaseUrl(value: string): string {
-  if (!value.trim()) {
-    throw new Error('请输入有效的 Magpie 网关地址，例如 http://127.0.0.1:3425/v1');
-  }
-  const url = parseCleanHttpUrl(value, MAGPIE_BASE_URL, 'Magpie 网关');
-  const strippedPath = url.pathname.replace(/\/+$/, '').replace(ENDPOINT_SUFFIX_RE, '').replace(/\/+$/, '');
-  url.pathname = strippedPath || '/v1';
-  return url.toString().replace(/\/+$/, '');
-}
-
-/** Canonicalize Ollama service root URL across settings, model discovery, and chat streaming. */
-export function ollamaBaseUrl(raw = ''): string {
-  const url = parseCleanHttpUrl(raw, OLLAMA_BASE_URL, 'Ollama 接口');
-  const strippedPath = url.pathname.replace(/\/+$/, '').replace(OLLAMA_SUFFIX_RE, '').replace(/\/+$/, '');
-  url.pathname = strippedPath;
-  return url.toString().replace(/\/+$/, '');
-}
-
-/** Record a live-verified base URL for a bare-origin OpenAI-compatible gateway. */
-export function pinProbedBaseUrl(verifiedBaseUrl: string): void {
-  try {
-    const url = new URL(verifiedBaseUrl);
-    probedBaseUrls.set(url.origin, verifiedBaseUrl.replace(/\/+$/, ''));
-  } catch {
-    /* Ignore malformed probe URLs */
-  }
-}
-
-/**
- * Return ordered candidate base URLs `[primary, fallback?]` for an OpenAI-compatible provider.
- * Explicit paths (e.g. `/v1`, `/api/v1`, `/api/paas/v4`) produce one exact candidate;
- * bare origins without a path produce `[primary, alternate]` so `/models` and `/v1/models`
- * can be contract-probed without hardcoded vendor domain lists.
- */
-export function openaiCompatibleBaseCandidates(
-  raw: string,
-  fallback = 'https://api.openai.com/v1',
-  label = 'OpenAI 兼容接口',
-): string[] {
-  const displayLabel = label.endsWith('接口') || label.endsWith('网关') || label.endsWith('服务') ? label : `${label} 接口`;
-  const trimmedRaw = raw.trim();
-  const url = parseCleanHttpUrl(trimmedRaw, fallback, displayLabel);
-  const strippedPath = url.pathname.replace(/\/+$/, '').replace(ENDPOINT_SUFFIX_RE, '').replace(/\/+$/, '');
-  if (strippedPath) {
-    url.pathname = strippedPath;
-    return [url.toString().replace(/\/+$/, '')];
-  }
-  if (!trimmedRaw) {
-    url.pathname = /\/v1\/?$/i.test(fallback) ? '/v1' : '';
-    return [url.toString().replace(/\/+$/, '')];
-  }
-  const pinned = probedBaseUrls.get(url.origin);
-  const rootBase = url.origin;
-  const v1Base = `${url.origin}/v1`;
-  if (pinned === rootBase) return [rootBase, v1Base];
-  if (pinned === v1Base) return [v1Base, rootBase];
-  return isLoopbackHost(url.hostname) ? [rootBase, v1Base] : [v1Base, rootBase];
-}
-
-export function openaiCompatibleBaseUrl(
-  raw: string,
-  fallback = 'https://api.openai.com/v1',
-  label = 'OpenAI 兼容接口',
-): string {
-  return openaiCompatibleBaseCandidates(raw, fallback, label)[0];
-}
 
 /** Reuse capability evidence gathered by settings; translation never fetches a catalogue. */
 export function magpieReasoningEffort(config: ProviderConfig): ProviderConfig['reasoningEffort'] | undefined {
   const effort = config.reasoningEffort;
   if (!effort || effort === 'default') return undefined;
-  const catalogue = modelCatalogues.get(magpieBaseUrl(config.baseUrl ?? MAGPIE_BASE_URL));
+  const catalogue = modelCatalogues.get(magpieBaseUrl(config.baseUrl ?? PROVIDER_URLS.magpie));
   // An existing configuration remains usable before the first successful catalogue fetch.
   if (!catalogue) return effort;
   const model = catalogue.find(item => item.id === config.model?.trim());
@@ -158,9 +73,9 @@ export async function magpieModels(baseUrl: string): Promise<ProviderModel[]> {
   const base = magpieBaseUrl(baseUrl);
   let response: Response;
   try {
-    response = await appFetch(`${base}/models`, { signal: AbortSignal.timeout(10_000) });
+    response = await appFetch(requestUrl(base, 'models'), { signal: AbortSignal.timeout(10_000), redirect: 'error' });
   } catch {
-    throw new Error(`无法连接 Magpie 网关（${base}），请确认网关已启动及地址正确`);
+    throw new Error(`无法连接 Magpie 网关（${base.split('?')[0]}），请确认网关已启动及地址正确`);
   }
   if (!response.ok) {
     throw new Error(`Magpie 模型列表请求失败（HTTP ${response.status}），请检查网关地址与访问设置`);
@@ -203,21 +118,21 @@ const NON_CHAT_MODEL = /\b(?:embedding|embeddings|moderation|whisper|tts|dall-e|
 /** Fetch available models for OpenAI-compatible, DeepSeek, Ollama, or Magpie providers. */
 export async function providerModels(
   provider: string,
-  config: { baseUrl?: string; apiKey?: string },
+  config: ProviderLookupConfig,
 ): Promise<ProviderModel[]> {
   if (provider === 'magpie') {
-    return magpieModels(config.baseUrl ?? MAGPIE_BASE_URL);
+    return magpieModels(config.baseUrl ?? PROVIDER_URLS.magpie);
   }
   if (provider === 'ollama') {
     const root = ollamaBaseUrl(config.baseUrl ?? '');
     let response: Response;
     try {
-      response = await appFetch(`${root}/api/tags`, { signal: AbortSignal.timeout(10_000) });
-      if (!response.ok) {
-        response = await appFetch(`${root}/v1/models`, { signal: AbortSignal.timeout(10_000) });
+      response = await appFetch(requestUrl(root, 'api/tags'), { signal: AbortSignal.timeout(10_000), redirect: 'error' });
+      if (response.status === 404 || response.status === 405) {
+        response = await appFetch(requestUrl(root, 'v1/models'), { signal: AbortSignal.timeout(10_000), redirect: 'error' });
       }
     } catch {
-      throw new Error(`无法连接 Ollama 服务（${root}），请确认 Ollama 已启动及地址正确`);
+      throw new Error(`无法连接 Ollama 服务（${root.split('?')[0]}），请确认 Ollama 已启动及地址正确`);
     }
     if (!response.ok) {
       throw new Error(`Ollama 模型列表请求失败（HTTP ${response.status}），请检查服务地址`);
@@ -244,72 +159,54 @@ export async function providerModels(
     return [...models.values()];
   }
   if (provider === 'openai' || provider === 'deepseek') {
-    const defaultBase = provider === 'deepseek' ? 'https://api.deepseek.com/v1' : 'https://api.openai.com/v1';
+    const defaultBase = PROVIDER_URLS[provider];
     const label = provider === 'deepseek' ? 'DeepSeek 接口' : 'OpenAI 兼容接口';
     const candidates = openaiCompatibleBaseCandidates(config.baseUrl ?? '', defaultBase, label);
     const primaryBase = candidates[0];
-    const apiKey = config.apiKey?.trim() ?? '';
+    const apiKey = checkedKey(config, primaryBase);
     if (!apiKey) throw new Error('请先输入 API Key 以拉取可用模型列表');
 
-    const fetchModelsAt = (base: string) => appFetch(`${base}/models`, {
-      headers: { authorization: `Bearer ${apiKey}` },
-      signal: AbortSignal.timeout(10_000),
-    });
-
     let activeBase = primaryBase;
-    let response: Response;
-    try {
-      response = await fetchModelsAt(primaryBase);
-    } catch {
-      throw new Error(`无法连接 ${label}（${primaryBase}），请检查接口地址与网络连接`);
-    }
-    if (response.status === 404 && candidates.length > 1) {
-      try {
-        const probe = await fetchModelsAt(candidates[1]);
-        if (probe.ok) {
-          response = probe;
-          activeBase = candidates[1];
-        }
-      } catch {
-        /* Keep primary 404 response if alternate probe fails */
-      }
-    }
-    if (!response.ok) {
-      let detail = '';
-      try {
-        const parsedErr = ProviderErrorSchema.safeParse(await response.json());
-        if (parsedErr.success) {
-          const errField = parsedErr.data.error;
-          const nestedMsg = typeof errField === 'string' ? errField : errField?.message;
-          const msg = nestedMsg ?? parsedErr.data.message ?? parsedErr.data.detail;
-          if (typeof msg === 'string' && msg.trim()) detail = `：${msg.trim().slice(0, 160)}`;
-        }
-      } catch { /* ignore */ }
-      throw new Error(`模型列表请求失败（HTTP ${response.status}${detail}），请检查接口地址与 API Key`);
-    }
     let json: unknown;
-    try {
-      json = await response.json();
-    } catch {
-      if (candidates.length > 1 && activeBase === primaryBase) {
-        try {
-          const probe = await fetchModelsAt(candidates[1]);
-          if (probe.ok) {
-            json = await probe.json();
-            activeBase = candidates[1];
-          }
-        } catch { /* fall through */ }
+    for (const base of candidates) {
+      activeBase = base;
+      let response: Response;
+      try {
+        response = await appFetch(requestUrl(base, 'models'), {
+          headers: { authorization: `Bearer ${apiKey}` },
+          signal: AbortSignal.timeout(10_000), redirect: 'error',
+        });
+      } catch {
+        throw new Error(`无法连接 ${label}（${base.split('?')[0]}），请检查接口地址与网络连接`);
       }
-      if (json === undefined) {
-        throw new Error(`${label} 返回了无效的模型列表 JSON，请检查接口地址是否包含 /v1`);
+      const hasAlternate = candidates.length > 1 && base === primaryBase;
+      if (!response.ok) {
+        if (hasAlternate && response.status === 404) {
+          await response.body?.cancel();
+          continue;
+        }
+        let detail = '';
+        try {
+          const parsedErr = ProviderErrorSchema.safeParse(await response.json());
+          if (parsedErr.success) {
+            const errField = parsedErr.data.error;
+            const nestedMsg = typeof errField === 'string' ? errField : errField?.message;
+            const msg = nestedMsg ?? parsedErr.data.message ?? parsedErr.data.detail;
+            if (typeof msg === 'string' && msg.trim()) detail = `：${safeProviderError(msg.trim(), apiKey).slice(0, 160)}`;
+          }
+        } catch { /* Non-JSON service error. */ }
+        throw new Error(`模型列表请求失败（HTTP ${response.status}${detail}），请检查接口地址与 API Key`);
+      }
+      try {
+        json = await response.json();
+        break;
+      } catch {
+        if (!hasAlternate) throw new Error(`${label} 返回了无效的模型列表 JSON，请检查接口地址是否包含 /v1`);
       }
     }
     const parsedModels = OpenAIModelsSchema.safeParse(json);
     if (!parsedModels.success) {
       throw new Error(`${label} 模型列表格式无效：缺少 data 数组`);
-    }
-    if (candidates.length > 1) {
-      pinProbedBaseUrl(activeBase);
     }
     const rawList = 'data' in parsedModels.data ? parsedModels.data.data : parsedModels.data.models;
     const allModels = new Map<string, ProviderModel>();
@@ -329,6 +226,7 @@ export async function providerModels(
     }
     const selected = chatModels.size ? chatModels : allModels;
     if (!selected.size) throw new Error('接口未返回任何可用模型');
+    if (candidates.length > 1) pinProbedBaseUrl(activeBase, defaultBase);
     return [...selected.values()];
   }
   throw new Error(`当前服务提供方（${provider}）不支持拉取模型列表`);

@@ -91,6 +91,41 @@ try {
   assert(thesis.filter(b => /学位论文|^第 2 章|^- \d+ -$/.test(b.text)).every(b => b.readingRole === 'publication'));
   assert(thesis.filter(b => /神经元|注：/.test(b.text)).every(isReadingContent), 'CJK sentences and one-off notes stay readable');
 
+  // Mixed-case running heads need both distinct repeated pages and a margin
+  // layout, not just text that happens to occur near the top of several pages.
+  const pages = [1, 2, 3, 4, 5];
+  const heights = new Map(pages.map(p => [p, 800]));
+  const title = 'Learning sparse systems through geometry';
+  const fullTitle = block(title, { page: 1, kind: 'h1', readingRole: 'title', bbox: [80, 90, 520, 105], sourceFontSize: 16 });
+  const article = (page, top = 80) => block('A recurring technical sentence.', { page, bbox: [50, top, 550, top + 11], sourceFontSize: 11 });
+  const echo = page => block(title, { page, kind: page === 4 ? 'h3' : 'p', bbox: [200, 50, 400, 59], sourceFontSize: 9 });
+  const echoed = [fullTitle, ...pages.slice(1).flatMap(p => [echo(p), article(p)])];
+  identifyRepeatedPublicationHeaders(echoed, heights);
+  assert.equal(echoed.filter(b => b.readingRole === 'publication').length, 4);
+  assert(isReadingContent(fullTitle), 'the real title remains visible and searchable');
+  assert(echoed.filter(b => b.text !== title).every(isReadingContent));
+
+  const pair = (page, dx = 0) => [
+    block('A. Chen et al.', { page, bbox: [25 + dx, 23, 140 + dx, 32], sourceFontSize: 9 }),
+    block('Journal of Mixed Media 578 (2024) 127348', { page, bbox: [325, 23.5, 570, 32.5], sourceFontSize: 9 }),
+  ];
+  const paired = pages.flatMap(p => [...pair(p, p % 2), article(p)]);
+  identifyRepeatedPublicationHeaders(paired, heights);
+  assert.equal(paired.filter(b => b.readingRole === 'publication').length, 10);
+  assert.equal(paired.length, 15);
+  for (const content of [
+    pages.flatMap(p => [pair(p)[0], article(p)]), // an isolated name is insufficient
+    pages.flatMap(p => [...pair(p), article(p, 36)]), // adjacent to main text
+    pages.flatMap(p => [...pair(p, p * 12), article(p)]), // changes alignment
+    pages.flatMap(p => [pair(p)[0], { ...pair(p)[1], bbox: [30, 23, 160, 32] }, article(p)]), // overlapping
+    pages.flatMap(p => [pair(p)[0], { ...pair(p)[1], text: 'Different topic ' + p }, article(p)]),
+    [fullTitle, ...pages.slice(1).flatMap(p => [{ ...echo(p), sourceFontSize: 16 }, article(p)])],
+    [fullTitle, echo(2), echo(2), echo(2), article(2), echo(3), article(3)],
+  ]) {
+    identifyRepeatedPublicationHeaders(content, heights);
+    assert(content.every(isReadingContent), 'ambiguous margin text is preserved');
+  }
+
   const portrait = { kind: 'image', x0: 40, y0: 100, x1: 112, y1: 190 };
   const bioLines = [{ text: authors[6].text, x0: 130, y0: 102, x1: 295, y1: 112 }];
   assert.equal(identifyAuthorPortraits([], [portrait], 600, 800, 10, 15, 15, () => bioLines).length, 1);

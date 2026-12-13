@@ -1,6 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import { reanchorNotes } from './reanchor.js';
+import { reconcileFormulas } from './formula-reviews.js';
 import { paths } from './paths.js';
 import { collectionDescendants } from '../shared/collection-tree.js';
 import { assertReflowBlocks } from '../shared/reflow-validation.js';
@@ -88,6 +89,7 @@ CREATE TABLE IF NOT EXISTS progress (
   paper_id  TEXT PRIMARY KEY REFERENCES papers(id) ON DELETE CASCADE,
   page      INTEGER NOT NULL DEFAULT 0,
   scroll    REAL NOT NULL DEFAULT 0,
+  anchor    TEXT,
   mode      TEXT NOT NULL DEFAULT 'reflow',
   updated_at TEXT NOT NULL
 );
@@ -138,8 +140,12 @@ if (
   db.exec("UPDATE papers SET reading_status = 'reading' WHERE last_read_at IS NOT NULL");
 }
 
+if (!(db.prepare('PRAGMA table_info(progress)').all() as Array<{ name: string }>).some(c => c.name === 'anchor')) {
+  db.exec('ALTER TABLE progress ADD COLUMN anchor TEXT');
+}
+
 let transactionSerial = 0;
-function transaction<T>(operation: () => T): T {
+export function transaction<T>(operation: () => T): T {
   const name = `slite_transaction_${++transactionSerial}`;
   db.exec(`SAVEPOINT ${name}`);
   try {
@@ -488,58 +494,11 @@ export const blocks = {
   },
 
   save(paperId: string, list: Block[]) {
+    if (!list.length) throw new Error('重排未生成任何内容，已保留原有排版。请查看原页。');
+    if (list.some(block => block.paperId !== paperId)) throw new Error('重排结果与当前文献不符，已保留原有排版。');
     assertReflowBlocks(list);
     const oldBlocks = blocks.list(paperId);
-    list = list.map((block) => {
-      if (block.kind !== 'math' || block.latex) return block;
-      const labels = block.eqNo?.match(/\([^()]+\)/g) ?? [];
-      const reviews = oldBlocks.filter(old => old.kind === 'math' && old.page === block.page).flatMap(old => [
-        ...(old.formulaReviews ?? []),
-        ...(old.eqNo && old.latex && (old.latexVerified || old.latexSource === 'manual')
-          ? [{ eqNo: old.eqNo, latex: old.latex, latexVerified: !!old.latexVerified, latexSource: old.latexSource }] : []),
-      ]);
-      const matchingReviews = labels.flatMap(eqNo => {
-        const candidates = reviews.filter(review => review.eqNo === eqNo);
-        const unique = candidates.filter((review, index) => candidates.findIndex(other =>
-          other.latex === review.latex && other.latexVerified === review.latexVerified && other.latexSource === review.latexSource) === index);
-        return unique;
-      });
-      if (labels.length > 1 && matchingReviews.length) block = { ...block, formulaReviews: matchingReviews };
-      const matches = oldBlocks.filter(
-        (old) =>
-          old.kind === 'math' &&
-          old.latex &&
-          old.page === block.page &&
-          (block.eqNo ? old.eqNo === block.eqNo : JSON.stringify(old.crop) === JSON.stringify(block.crop)),
-      );
-      const previous = matches.length === 1 ? matches[0] : undefined;
-      const restored = labels.length === 1 && matchingReviews.length === 1 ? matchingReviews[0] : undefined;
-      // Keep human-reviewed/edited formulas; refresh unreviewed machine drafts from the improved parser.
-      if (previous?.latexVerified || previous?.latexSource === 'manual' || restored) {
-        const review = previous?.latexVerified || previous?.latexSource === 'manual' ? previous : restored!;
-        return {
-          ...block,
-          latex: review.latex,
-          latexVerified: review.latexVerified,
-          latexSource: review.latexSource,
-        };
-      }
-      if (block.nativeLatex)
-        return {
-          ...block,
-          latex: block.nativeLatex,
-          latexVerified: false,
-          latexSource: 'pdf-structure' as const,
-        };
-      return previous
-        ? {
-            ...block,
-            latex: previous.latex,
-            latexVerified: previous.latexVerified,
-            latexSource: previous.latexSource,
-          }
-        : block;
-    });
+    list = reconcileFormulas(oldBlocks, list);
     const anchored = reanchorNotes(oldBlocks, list, notes.list(paperId));
     const del = db.prepare(`DELETE FROM blocks WHERE paper_id = ?`);
     const ins = db.prepare(
@@ -737,14 +696,18 @@ export const translations = {
 export const progress = {
   get(paperId: string): Progress | null {
     const row = db
-      .prepare(`SELECT page, scroll, mode FROM progress WHERE paper_id = ?`)
-      .get(paperId) as unknown as Progress | undefined;
-    return row ?? null;
+      .prepare(`SELECT page, scroll, mode, anchor FROM progress WHERE paper_id = ?`)
+      .get(paperId) as unknown as (Omit<Progress, 'anchor'> & { anchor: string | null }) | undefined;
+    if (!row) return null;
+    const { anchor, ...position } = row;
+    const parsed = parseJson<Progress['anchor']>(anchor, undefined);
+    return parsed ? { ...position, anchor: parsed } : position;
   },
   set(paperId: string, p: Progress) {
     db.prepare(
-      `INSERT INTO progress (paper_id, page, scroll, mode, updated_at) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(paper_id) DO UPDATE SET page=excluded.page, scroll=excluded.scroll, mode=excluded.mode, updated_at=excluded.updated_at`,
-    ).run(paperId, p.page ?? 0, p.scroll ?? 0, p.mode ?? 'reflow', new Date().toISOString());
+      `INSERT INTO progress (paper_id, page, scroll, mode, anchor, updated_at) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(paper_id) DO UPDATE SET page=excluded.page, scroll=excluded.scroll,
+         mode=excluded.mode, anchor=excluded.anchor, updated_at=excluded.updated_at`,
+    ).run(paperId, p.page ?? 0, p.scroll ?? 0, p.mode ?? 'reflow', p.anchor ? JSON.stringify(p.anchor) : null, new Date().toISOString());
   },
 };

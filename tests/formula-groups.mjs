@@ -8,8 +8,44 @@ import { build } from 'esbuild';
 const temp = await fs.mkdtemp(path.join(os.tmpdir(), 'formula-groups-'));
 try {
   const file = path.join(temp, 'math.mjs');
-  await build({ entryPoints: ['renderer/src/reflow/math.ts'], bundle: true, platform: 'node', format: 'esm', outfile: file });
-  const { extractMathRegions } = await import(pathToFileURL(file));
+  await build({
+    stdin: { contents: "export * from './renderer/src/reflow/math.ts'; export * from './renderer/src/reflow/text-layout.ts';", resolveDir: process.cwd() },
+    bundle: true, platform: 'node', format: 'esm', outfile: file,
+  });
+  const { extractMathRegions, detectGutter } = await import(pathToFileURL(file));
+  for (const scale of [.75, 1, 1.5]) {
+    const item = (str, x, y, w, font = 'Times') => ({ str, x: x * scale, y: y * scale, w: w * scale, h: 10 * scale, font, bold: false });
+    const prose = [
+      item('The first body line crosses the origin of the putative second column.', 50, 80, 500),
+      item('The next full body line ends in a short continuation on the line below', 50, 94, 500),
+      item('afterward:', 50, 108, 50),
+    ];
+    const display = Array.from({ length: 6 }, (_, i) => [
+      item('x', 180, 127 + 18 * i, 8, 'CMMI10'), item('=', 194, 127 + 18 * i, 7, 'CMMI10'),
+      item('value', 210, 127 + 18 * i, 33, 'CMMI10'), item('(' + (i + 1) + ')', 536, 127 + 18 * i, 14),
+    ]).flat();
+    assert(detectGutter(display, 600 * scale) !== null, 'do not infer the page layout from repeated numbers alone');
+    const single = [...prose, ...display];
+    assert.equal(detectGutter(single, 600 * scale), null, 'a number rail is not an independent column');
+    const equations = extractMathRegions(single, 10 * scale, 600 * scale, [{ x0: 50 * scale, x1: 550 * scale }]);
+    assert.equal(equations.length, 1);
+    assert.equal(equations[0].eqNo, '(1), (2), (3), (4), (5), (6)');
+    assert(!equations[0].text.includes('afterward'), 'a one-word paragraph tail stays selectable');
+    assert(equations[0].y0 > 111 * scale, 'text flow also bounds source crop padding');
+    assert(!equations[0].nativeLatex, 'a grouped source image is not a verified formula reconstruction');
+    const independent = (x, w) => Array.from({ length: 7 }, (_, i) => [
+      item('Left-side content.', 50, 250 + 14 * i, 205),
+      item('Right', x, 250 + 14 * i, w),
+    ]).flat();
+    for (const [x, w] of [[320, 230], [410, 24]]) {
+      const gap = detectGutter([...single, ...independent(x, w)], 600 * scale);
+      assert(gap > 255 * scale && gap < x * scale, 'retain true narrow and full-width text tracks');
+    }
+    const parallel = display.map(glyph => ({ ...glyph, x: glyph.x * .48, w: glyph.w * .48 }));
+    assert(detectGutter([...parallel, ...parallel.map(glyph => ({ ...glyph, x: glyph.x + 300 * scale }))],
+      600 * scale) !== null, 'simultaneous left/right math columns may each have a number rail');
+  }
+  console.log('PASS single-column equation rails, paragraph tails, narrow columns and parallel displays at three scales');
   const fixtures = JSON.parse(await fs.readFile('tests/fixtures/reflow-formula-layout.json', 'utf8'));
   for (const fixture of fixtures) {
     const regions = extractMathRegions(fixture.items, fixture.body, fixture.pageWidth, fixture.columns, fixture.obstacles, fixture.drawings);

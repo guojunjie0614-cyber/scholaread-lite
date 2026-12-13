@@ -1,4 +1,5 @@
 import type { Block } from '@shared/types';
+import { identifyRunningHeads } from './running-heads';
 
 interface FrontLine {
   text: string; y: number; size: number; bold: boolean;
@@ -54,7 +55,11 @@ function isRunningTitle(text: string): boolean {
 export function identifyRepeatedPublicationHeaders(blocks: Block[], pageHeights: ReadonlyMap<number, number>): void {
   const repeated = new Map<string, Set<number>>();
   const candidates: Block[] = [];
+  const pages = new Map<number, Block[]>();
   for (const block of blocks) {
+    const page = pages.get(block.page) ?? [];
+    page.push(block);
+    pages.set(block.page, page);
     const height = pageHeights.get(block.page);
     if (!height || !block.bbox || block.kind !== 'p' || block.readingRole) continue;
     const top = block.bbox[1] < height * .09;
@@ -69,8 +74,8 @@ export function identifyRepeatedPublicationHeaders(blocks: Block[], pageHeights:
       !(block.bbox[3] < height * .065 || block.bbox[1] > height * .95) ||
       !/^[\p{Lu}\d\s.,:;()/'’|—–-]+$/u.test(block.text)) continue;
     const key = block.text.replace(/\d+/g, '#').replace(/\s+/g, ' ').trim();
-    const pages = repeated.get(key) ?? new Set<number>();
-    pages.add(block.page); repeated.set(key, pages);
+    const seen = repeated.get(key) ?? new Set<number>();
+    seen.add(block.page); repeated.set(key, seen);
     candidates.push(block);
   }
   // A stream boundary may split a centered publisher banner into multiple
@@ -81,7 +86,7 @@ export function identifyRepeatedPublicationHeaders(blocks: Block[], pageHeights:
       !(ACCEPTANCE_NOTICE.test(seed.text) || RIGHTS_NOTICE.test(seed.text))) continue;
     const top = seed.bbox[1] < height * .055;
     let edge = seed.bbox[3];
-    const nearby = blocks.filter(block => block.page === seed.page && block.bbox && !block.readingRole && block.kind === 'p')
+    const nearby = pages.get(seed.page)!.filter(block => block.bbox && !block.readingRole && block.kind === 'p')
       .sort((a, b) => a.bbox![1] - b.bbox![1]);
     for (const block of nearby) {
       const box = block.bbox!;
@@ -97,6 +102,7 @@ export function identifyRepeatedPublicationHeaders(blocks: Block[], pageHeights:
     if (repeated.get(key)!.size >= Math.max(2, Math.ceil(pageHeights.size * .4))) block.readingRole = 'publication';
   }
   identifyRepeatedMarginLines(blocks, pageHeights);
+  identifyRunningHeads(pages, pageHeights);
 }
 
 /**
@@ -135,12 +141,41 @@ function identifyRepeatedMarginLines(blocks: Block[], pageHeights: ReadonlyMap<n
   }
 }
 
+const center = (line: FrontLine) => (line.x0 + line.x1) / 2;
+
+/** A centered name row between the title and a centered affiliation. Require
+ * an institution or email, not a dictionary of names or the presence of commas. */
+function centeredByline(title: FrontLine, names: FrontLine, next: FrontLine | undefined, contact: FrontLine | undefined, body: number) {
+  if (!next || title.size < body * 1.18 || names.size < body || names.size >= title.size ||
+      names.y <= title.y || names.y - title.y > title.size * 3.5 ||
+      next.y <= names.y || next.y - names.y > names.size * 2 || next.bold ||
+      Math.abs(center(title) - center(names)) > body * 1.5 || Math.abs(center(next) - center(names)) > body * 1.5 ||
+      names.x1 - names.x0 < body * 10 || BODY_START.test(names.text) || BODY_START.test(next.text)) return false;
+  return AFFILIATION.test(next.text) || next.text.includes('@') || !!contact &&
+    contact.y - next.y < next.size * 1.8 && Math.abs(center(contact) - center(next)) < body * 2 && contact.text.includes('@');
+}
+
+/** A synthetic space across the gutter can make only half the byline look
+ * page-wide. Reunite both halves before columns are ordered. */
+export function splitByline<T extends FrontLine>(lines: T[], body: number, height: number, gutter: number): T[] {
+  for (let i = 1; i + 2 < lines.length && lines[i].y < height * .35; i++) {
+    const title = lines[i - 1], left = lines[i], right = lines[i + 1];
+    if (title.y > height * .23 || left.y !== right.y || Math.abs(left.size - right.size) > body * .1 ||
+        center(left) >= gutter || center(right) <= gutter || right.x0 - left.x1 > body * 4) continue;
+    const row = { ...left, x1: right.x1, text: left.text + ' ' + right.text };
+    if (centeredByline(title, row, lines[i + 2], lines[i + 3], body)) return [left, right];
+  }
+  return [];
+}
+
 /** Bounded to the first page's opening typography; ordinary body prose never becomes metadata. */
 export function identifyFrontMatter(lines: FrontLine[], body: number, height: number): void {
   const start = lines.findIndex(line => !line.readingRole && line.text.trim());
   if (start < 0) return;
   const first = lines[start];
-  if (first.y > height * .23 || first.text.length < 24 || BODY_START.test(first.text) ||
+  // A short Han title can occupy as much space as a much longer Latin title.
+  const compactTitle = first.bold && (first.text.match(/[\u3400-\u9fff]/g) ?? []).length >= 12;
+  if (first.y > height * .23 || (first.text.length < 24 && !compactTitle) || BODY_START.test(first.text) ||
     !(first.size >= body * 1.5 || (first.bold && first.size >= body * 1.18))) return;
   let end = start;
   first.readingRole = 'title';
@@ -152,15 +187,22 @@ export function identifyFrontMatter(lines: FrontLine[], body: number, height: nu
     line.readingRole = 'title';
     end = i;
   }
-  let affiliation = false;
+  if (lines[end + 1] && centeredByline(lines[end], lines[end + 1], lines[end + 2], lines[end + 3], body)) {
+    lines[end + 1].readingRole = 'authors';
+    lines[end + 2].readingRole = 'affiliations';
+    end += 2;
+  }
+  let affiliation = lines[end].readingRole === 'affiliations';
   for (let i = end + 1; i < lines.length; i++) {
     const line = lines[i], previous = lines[i - 1];
     if (/^preprint\s*[,;—-]\s*(?:compiled|published|revised)\b/i.test(line.text)) {
       line.readingRole = 'publication';
       continue;
     }
+    const hanByline = !affiliation && /^[\u3400-\u9fff]{2,4}[,，*∗†‡\d\s]+[\u3400-\u9fff]{2,4}/.test(line.text) &&
+      AFFILIATION.test(lines[i + 1]?.text ?? '');
     if (line.y > height * .45 || line.y - previous.y > Math.max(previous.size, line.size) * 3 ||
-      line.x1 < first.x0 || line.x0 > first.x1 || BODY_START.test(line.text) || line.bold) break;
+      line.x1 < first.x0 || line.x0 > first.x1 || BODY_START.test(line.text) || (line.bold && !hanByline)) break;
     const institution = AFFILIATION.test(line.text.replace(/^[\d, *†‡]+/, ''));
     const names = !affiliation && line.size >= body && line.size < first.size &&
       /[,，]/.test(line.text) && !/[.!?。！？]$/.test(line.text) &&

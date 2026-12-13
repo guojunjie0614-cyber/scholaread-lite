@@ -1,4 +1,4 @@
-import type { RawItem } from './analyze';
+import type { RawItem } from './text-layout';
 import type { Drawing, Rect } from './regions';
 import { parseCaption } from './captions';
 import { identifyBiographySubject } from './reading-roles';

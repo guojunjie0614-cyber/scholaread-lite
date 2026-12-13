@@ -6,6 +6,9 @@ release/
 *.tsbuildinfo
 .DS_Store
 .env
+.env.*
+!.env.example
+coverage/
 
 .venv-formula-ocr/
 .models/

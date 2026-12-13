@@ -3,18 +3,20 @@ import fs from 'node:fs/promises';
 import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { parseArgs } from 'node:util';
 import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 
 /**
- * Build a deterministic, front-compressed modern American English lexicon
+ * Build a front-compressed English lexicon from this Mac's dictionaries
  * (`shared/generated/english-lexicon.ts`) verified by macOS `NSSpellChecker` (`en_US`).
  *
  * Candidate pool:
  *   1. `/usr/share/dict/words` and `/usr/share/dict/web2a`
- *   2. Unbroken mid-line alphabetic words harvested from local library PDFs (if available)
- * Every candidate must pass `NSSpellChecker` (`en_US`) so archaic 1934 non-words,
- * OCR noise, and concatenated compounds are excluded.
+ *   2. Unbroken alphabetic words from an explicitly supplied --corpus directory
+ * Results depend on the installed macOS dictionaries and optional input corpus.
  */
+const { values } = parseArgs({ options: { corpus: { type: 'string' } } });
+if (process.platform !== 'darwin') throw new Error('Generating the lexicon requires macOS and NSSpellChecker.');
 const candidates = new Set();
 
 for (const dictPath of ['/usr/share/dict/words', '/usr/share/dict/web2a']) {
@@ -28,13 +30,16 @@ for (const dictPath of ['/usr/share/dict/words', '/usr/share/dict/web2a']) {
   }
 }
 
-const libraryDir = path.join(os.homedir(), 'Library/Application Support/ScholarLite/library');
-if (fsSync.existsSync(libraryDir)) {
-  const files = (await fs.readdir(libraryDir)).filter(f => f.endsWith('.pdf')).sort().slice(0, 160);
+if (!candidates.size) throw new Error('No macOS dictionary found; keeping the checked-in lexicon.');
+if (values.corpus) {
+  const directory = path.resolve(values.corpus);
+  const files = (await fs.readdir(directory)).filter(file => /\.pdf$/i.test(file)).sort().slice(0, 160);
+  if (!files.length) throw new Error('The supplied corpus contains no PDFs.');
   for (const file of files) {
+    const data = new Uint8Array(await fs.readFile(path.join(directory, file)));
+    const task = getDocument({ data, isEvalSupported: false, useSystemFonts: true, fontExtraProperties: true, verbosity: 0 });
     try {
-      const data = new Uint8Array(await fs.readFile(path.join(libraryDir, file)));
-      const pdf = await getDocument({ data, useSystemFonts: true, verbosity: 0 }).promise;
+      const pdf = await task.promise;
       const maxPage = Math.min(pdf.numPages, 20);
       for (let p = 1; p <= maxPage; p++) {
         const tc = await (await pdf.getPage(p)).getTextContent();
@@ -46,9 +51,8 @@ if (fsSync.existsSync(libraryDir)) {
           }
         }
       }
-      await pdf.destroy();
-    } catch {
-      /* Skip unreadable PDFs */
+    } finally {
+      await task.destroy();
     }
   }
 }
@@ -79,6 +83,7 @@ try! valid.sorted().joined(separator: "\\n").write(toFile: args[2], atomically: 
   execFileSync('swift', ['-e', swiftScript, inputPath, outputPath], { stdio: 'inherit' });
 
   const verified = (await fs.readFile(outputPath, 'utf8')).split('\n').filter(Boolean);
+  if (!verified.length) throw new Error('No valid words found; keeping the checked-in lexicon.');
   const encoded = [];
   let prev = '';
   for (const word of verified) {

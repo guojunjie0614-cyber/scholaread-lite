@@ -44,8 +44,16 @@ const server = http.createServer(async (req, res) => {
   if (input.startsWith('auth')) { res.writeHead(401); return res.end('{"error":"test auth"}'); }
   if (input.startsWith('reject-temp') && body.temperature !== undefined) {
     res.writeHead(400);
+    if (input.startsWith('reject-temp-code')) {
+      return res.end(JSON.stringify({ error: { code: 'unsupported_parameter', param: 'temperature', message: 'Unavailable' } }));
+    }
     return res.end(JSON.stringify({ error: { message: "Unsupported parameter: 'temperature' is not supported with this model." } }));
   }
+  if (input.startsWith('reject-temp-failed') || input.startsWith('unsupported-effort')) {
+    res.writeHead(400);
+    return res.end(JSON.stringify({ error: { message: "Unsupported parameter: 'reasoning_effort'" } }));
+  }
+  if (input.startsWith('reject-temp-cancel')) return controlled.set(input, () => respond(translated()));
   if (input.includes('bad-400-seg')) {
     res.writeHead(400);
     return res.end(JSON.stringify({ error: { message: 'Input triggered upstream content filter on segment' } }));
@@ -159,11 +167,53 @@ try {
   const beforeAuth = requests.length;
   await assert.rejects(translateBatch(['auth one', 'auth two', 'auth three']), /401：test auth/);
   assert.equal(requests.length - beforeAuth, 1, 'auth failure must not retry or fan out');
-  // Issue #5: HTTP 400 due to unsupported optional parameter (e.g. temperature on reasoning model) retries without optional params
-  const beforeTempFallback = requests.length;
-  assert.deepEqual((await translateBatch(['reject-temp paragraph'])).results, ['译:reject-temp paragraph']);
-  assert.equal(requests.length - beforeTempFallback, 2, 'HTTP 400 with optional params retries once without temperature/reasoning');
-  assert.equal(requests.at(-1).body.temperature, undefined);
+  // A retry may omit only a specifically rejected temperature, never requested reasoning.
+  const config = globalThis.backendTestSettings.translate;
+  config.activeProvider = 'openai';
+  const locked = { baseUrl, model: 'fixed-temp', apiKey: 'synthetic-only', temperature: 0.2, reasoningEffort: 'high' };
+  const testLocked = async (text, expected, changes = {}) => {
+    config.providers.openai = { ...locked, ...changes };
+    const before = requests.length;
+    const result = await translateBatch([text], undefined, undefined, { refresh: true });
+    assert.deepEqual(result.results, ['译:' + text]);
+    const calls = requests.slice(before);
+    assert.equal(calls.length, expected, text);
+    assert.equal(calls[0].body.temperature, expected === 2 ? config.providers.openai.temperature : undefined);
+    assert.equal(calls.at(-1).body.temperature, undefined);
+    for (const entry of calls) {
+      assert.equal(entry.body.reasoning_effort, config.providers.openai.reasoningEffort);
+      assert.equal(entry.body.model, config.providers.openai.model);
+      assert.equal(entry.wireInput, '⟦SEG:0⟧\n' + text);
+    }
+  };
+  await testLocked('reject-temp paragraph', 2);
+  await testLocked('reject-temp warm', 1);
+  for (const change of [{ model: 'alternate' }, { baseUrl: baseUrl + '/team' }, { baseUrl: baseUrl + '?tenant=two' },
+    { apiKey: 'different-synthetic-key' }, { reasoningEffort: 'max' }, { temperature: 0.8 }]) {
+    await testLocked('reject-temp-code isolated scope', 2, change);
+  }
+  config.providers.openai = { ...locked, model: 'retry-fails' };
+  const failedBefore = requests.length;
+  await assert.rejects(translateBatch(['reject-temp-failed input']), /reasoning_effort/);
+  assert.equal(requests.length - failedBefore, 2);
+  await testLocked('reject-temp after failure', 2, { model: 'retry-fails' });
+  config.providers.openai = { ...locked, model: 'cancelled' };
+  const cancellation = new AbortController();
+  const cancelled = assert.rejects(translateBatch(['reject-temp-cancel input'], undefined, cancellation.signal), { name: 'AbortError' });
+  await waitFor(() => controlled.has('reject-temp-cancel input'), 'reduced request should start');
+  cancellation.abort();
+  await cancelled;
+  await testLocked('reject-temp after cancellation', 2, { model: 'cancelled' });
+  config.providers.openai = { ...locked, model: 'no-effort' };
+  const genericBefore = requests.length;
+  await assert.rejects(translateBatch(['unsupported-effort one', 'unsupported-effort two']), /reasoning_effort/);
+  assert.equal(requests.length - genericBefore, 1, 'a generic option error does not retry or fan out into segments');
+  const realNow = Date.now;
+  try {
+    Date.now = () => realNow() + 16 * 60_000;
+    await testLocked('reject-temp after expiry', 2);
+  } finally { Date.now = realNow; }
+  config.activeProvider = 'magpie';
   // Issue #5: Multi-segment batch where a single segment causes HTTP 400 isolates the failing segment and surfaces server detail
   await assert.rejects(
     translateBatch(['healthy seg 1', 'bad-400-seg', 'healthy seg 2']),

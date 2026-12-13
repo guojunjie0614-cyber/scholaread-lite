@@ -2,6 +2,7 @@ import { app, BrowserWindow, clipboard, ipcMain, type IpcMainInvokeEvent, type W
 import path from 'node:path';
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { devServerUrl, isDevPage } from '../dev-server.js';
 import { chatService } from './service.js';
 import type { AgentConfig, AgentId, ChatSendInput } from '../../shared/chat-types.js';
 
@@ -9,7 +10,7 @@ function trusted(sender: WebContents): boolean {
   if (sender.isDestroyed() || !BrowserWindow.fromWebContents(sender)) return false;
   try {
     const url = new URL(sender.getURL());
-    if (process.env.VITE_DEV_SERVER_URL) return url.origin === new URL(process.env.VITE_DEV_SERVER_URL).origin;
+    if (devServerUrl(process.env, app.isPackaged)) return isDevPage(url);
     // The macOS bundle links Resources/app to the checkout; Chromium resolves that link.
     return url.protocol === 'file:' && fs.realpathSync(fileURLToPath(url)) === fs.realpathSync(path.join(app.getAppPath(), 'dist/index.html'));
   } catch { return false; }

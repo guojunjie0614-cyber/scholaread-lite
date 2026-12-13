@@ -137,13 +137,15 @@ async function agyCatalog(provider: AgentInfo, cwd: string): Promise<ChatModel[]
 
 export function createModelCatalog(root: string, getProviders: () => AgentInfo[]) {
   let cache: { key: string; value: ChatCatalog } | undefined;
+  let revision = 0;
   let pending: { key: string; promise: Promise<ChatCatalog> } | undefined;
   const cwd = path.join(root, 'catalog'); fs.mkdirSync(cwd, { recursive: true });
   return async (refresh = false): Promise<ChatCatalog> => {
     if (typeof refresh !== 'boolean') throw new Error('模型目录刷新参数无效');
     const providers = getProviders(), key = JSON.stringify(providers.map(provider => [provider.id, provider.executablePath, provider.config, provider.available, provider.unavailableReason]));
-    if (!refresh && cache?.key === key) return cache.value;
     if (pending?.key === key) return pending.promise;
+    if (!refresh && cache?.key === key) return cache.value;
+    const request = ++revision;
     const promise = (async () => {
       const results = await Promise.all(providers.map(async provider => {
         if (!provider.available) return { provider, models: [] as ChatModel[], error: provider.unavailableReason ?? '未找到本机连接，请在连接设置中检查可执行文件' };
@@ -167,7 +169,9 @@ export function createModelCatalog(root: string, getProviders: () => AgentInfo[]
         });
       }
       const value: ChatCatalog = { models, ...(errors.length ? { errors } : {}) };
-      cache = { key, value }; return value;
+      // A slower previous executable must not evict the newly selected directory.
+      if (request === revision) cache = { key, value };
+      return value;
     })();
     pending = { key, promise };
     try { return await promise; } finally { if (pending?.promise === promise) pending = undefined; }

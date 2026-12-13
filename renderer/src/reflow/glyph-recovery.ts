@@ -1,6 +1,7 @@
-import type { RawItem } from './analyze';
+import type { RawItem } from './text-layout';
 
 interface SourceFont {
+  type?: string;
   name?: string;
   composite?: boolean;
   differences?: Array<string | undefined>;
@@ -207,8 +208,49 @@ export function hasUnmappedGlyphs(text: string): boolean {
   return /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uFFFD]/.test(text);
 }
 
+// Some mixed CJK/TeX exports incorrectly apply a Han font's ToUnicode page to
+// an entire Computer Modern Roman font. Verify the *whole* single-byte mapping
+// and its Latin encoding; never infer an offset from the text of a paragraph.
+const romanBases = new WeakMap<SourceFont, number | null>();
+function shiftedRomanBase(font: SourceFont): number | null {
+  if (romanBases.has(font)) return romanBases.get(font)!;
+  romanBases.set(font, null);
+  const map = font.toUnicode?._map;
+  if (font.type !== 'Type1' || font.composite !== false || !font.toFontChar ||
+      !/^(?:[A-Z]{6}\+)?CM(?:R|BX)\d+$/.test(font.name ?? '') ||
+      font.differences?.some(Boolean) || map?.length !== 256) return null;
+  const base = map[0]?.charCodeAt(0);
+  if (!base || base < 0x4e00 || base > 0x9f00 || base % 256) return null;
+  for (let code = 0; code < 256; code++) {
+    if (map[code] !== String.fromCharCode(base + code)) return null;
+    const letter = String.fromCharCode(code);
+    if (/[A-Za-z]/.test(letter) && font.defaultEncoding?.[code] !== letter) return null;
+  }
+  romanBases.set(font, base);
+  return base;
+}
+
+// Non-ASCII slots visible in the embedded OT1 Roman charset, including
+// ligatures and paired quotation marks. Unknown slots retain the source crop.
+const OT1_SPECIAL: Record<number, string> = {
+  11: 'ff', 12: 'fi', 13: 'fl', 14: 'ffi', 15: 'ffl', 16: 'ı', 19: '´',
+  34: '”', 39: '’', 92: '“', 96: '‘', 123: '–', 124: '—', 127: '¨',
+};
+function recoverRoman(text: string, font: SourceFont, base: number) {
+  return text.replace(/[\u4e00-\u9fff]/g, glyph => {
+    const code = glyph.charCodeAt(0) - base;
+    if (code < 0 || code > 255 || font.toFontChar?.[code] === undefined) return glyph;
+    const ascii = String.fromCharCode(code);
+    return OT1_SPECIAL[code] ?? (/[a-zA-Z0-9 !#$%&()*+,./:;=?@\[\]-]/.test(ascii) ? ascii : '\uFFFD');
+  });
+}
+
 export function recoverEncodedGlyphs(text: string, font: SourceFont | undefined): string {
   if (!font) return text;
+  if (/[\u4e00-\u9fff]/.test(text)) {
+    const base = shiftedRomanBase(font);
+    if (base !== null) return recoverRoman(text, font, base);
+  }
   // Verified against rendered pages (Neurocomputing 545 Eq. 14; Nat. Commun. "X(i) ∈ ℝ^d",
   // "T ⊂ {0, …}") and the balanced ð/Þ counts across the library. Every other printable
   // slot is unknown and becomes unmapped, so the reader shows the source crop instead.

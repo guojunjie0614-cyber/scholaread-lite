@@ -5,7 +5,7 @@ import { defineComponent } from "@openuidev/react-lang";
 import { Fragment } from "react";
 import { z } from "zod/v4";
 import { inline, MarkdownBlocks } from "./markdown";
-import { children, color, cx, fg, webUrl } from "./style";
+import { children, color, cx, fg } from "./style";
 
 const str = (value: unknown) => (value == null ? "" : String(value));
 const HEADING_LEVEL: Record<string, number> = { "3xl": 1, "2xl": 2, xl: 2, lg: 2, md: 3, sm: 4 };

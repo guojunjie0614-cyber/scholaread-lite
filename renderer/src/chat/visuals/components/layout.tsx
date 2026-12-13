@@ -1,8 +1,8 @@
 // Adapted from thesysdev/open-intelligent-ui (MIT); see THIRD_PARTY_NOTICES.md.
 "use client";
 
-import { defineComponent, FormNameContext } from "@openuidev/react-lang";
-import { useId, type CSSProperties } from "react";
+import { defineComponent } from "@openuidev/react-lang";
+import type { CSSProperties } from "react";
 import { z } from "zod/v4";
 import { bg, children, color, onColor, cx, length, radius, radiusSchema, size, space } from "./style";
 
@@ -151,20 +151,4 @@ export const Spacer = defineComponent({
   props: z.object({}),
   description: "Fills the free space in a Row.",
   component: () => <div className="iui-spacer" aria-hidden />,
-});
-
-export const Form = defineComponent({
-  name: "Form",
-  props: z.object({ children }),
-  description: "Groups fields; their values go with any @ToAssistant inside.",
-  component: function FormView({ props, renderNode, statementId }) {
-    const id = useId();
-    return (
-      <FormNameContext.Provider value={statementId ?? id}>
-        <form className="iui-form" onSubmit={(event) => event.preventDefault()}>
-          {renderNode(props.children)}
-        </form>
-      </FormNameContext.Provider>
-    );
-  },
 });

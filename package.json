@@ -2,11 +2,14 @@
   "name": "scholarlite",
   "productName": "ScholarLite",
   "version": "0.1.0",
-  "description": "\u5f00\u6e90\u8bba\u6587\u9605\u8bfb\u5668\uff1aPDF \u91cd\u6392\u3001\u6bb5\u843d\u7ffb\u8bd1\u3001\u7b14\u8bb0\u6279\u6ce8\u4e0e\u672c\u673a Agent \u5bf9\u8bdd\u3002",
+  "description": "开源论文阅读器：PDF 重排、段落翻译、笔记批注与本机 Agent 对话。",
   "license": "MIT",
   "private": true,
   "type": "module",
   "main": "dist-electron/main.cjs",
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "dev": "node scripts/dev.mjs",
     "build:main": "node scripts/build-main.mjs",
@@ -16,12 +19,20 @@
     "app:mac": "npm run build && node scripts/create-mac-app.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node scripts/run-tests.mjs",
+    "check": "npm run typecheck && npm run check:visual-prompt && npm test && npm run build && node tests/tooling/production.mjs",
+    "check:visual-prompt": "node scripts/generate-visual-prompt.mjs --check",
+    "test:dev": "node tests/tooling/development.mjs",
+    "test:startup": "node tests/tooling/startup.cjs",
+    "test:reader": "node tests/renderer/reader.mjs",
     "test:corpus": "node tests/corpus-acceptance.mjs",
+    "test:conference": "node tests/conference-acceptance.mjs",
     "inspect:reflow": "node tests/reflow-sample.mjs",
+    "bench:reflow": "node scripts/benchmark-reflow.mjs",
     "generate:visual-prompt": "node scripts/generate-visual-prompt.mjs",
     "generate:lexicon": "node scripts/generate-lexicon.mjs"
   },
   "devDependencies": {
+    "@napi-rs/canvas": "0.1.100",
     "@types/node": "^24.19.2",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",

@@ -1,5 +1,5 @@
 import type { TextRun } from '@shared/types';
-import type { RawItem } from './analyze';
+import type { RawItem } from './text-layout';
 import { MATH_EXTENSION_FONT } from './math-fonts';
 
 export interface InlineLine { items: RawItem[]; y: number; size: number }
@@ -42,19 +42,22 @@ export function spaceThreshold(prevInk: RawItem | null, nextInk: RawItem): numbe
 }
 
 export function filterSubSpaceItems(sorted: RawItem[]): RawItem[] {
-  return sorted.filter((it, idx) => {
-    if (/\S/.test(it.str)) return true;
-    let prev: RawItem | null = null;
-    for (let k = idx - 1; k >= 0; k--) {
-      if (/\S/.test(sorted[k].str)) { prev = sorted[k]; break; }
+  // Evaluate a whole whitespace run once, even if a producer emitted a long
+  // sequence of separate space glyphs. Never lose real between-word spaces.
+  const kept: RawItem[] = [];
+  let previous = -1;
+  for (let i = 0; i < sorted.length; i++) {
+    const item = sorted[i];
+    if (!/\S/.test(item.str)) continue;
+    if (previous >= 0 && i > previous + 1) {
+      const prev = sorted[previous];
+      if (item.x - (prev.x + prev.w) > spaceThreshold(prev, item))
+        for (let j = previous + 1; j < i; j++) kept.push(sorted[j]);
     }
-    let next: RawItem | null = null;
-    for (let k = idx + 1; k < sorted.length; k++) {
-      if (/\S/.test(sorted[k].str)) { next = sorted[k]; break; }
-    }
-    if (!prev || !next) return false;
-    return next.x - (prev.x + prev.w) > spaceThreshold(prev, next);
-  });
+    kept.push(item);
+    previous = i;
+  }
+  return kept;
 }
 
 export function splitTrailingAccentItems(items: RawItem[]): RawItem[] {

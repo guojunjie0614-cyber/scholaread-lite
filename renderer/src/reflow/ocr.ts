@@ -1,8 +1,9 @@
 import type { PDFPageProxy } from 'pdfjs-dist';
 import { api } from '@/lib/api';
-import type { RawItem } from './analyze';
+import type { RawItem } from './text-layout';
 
-export async function recognizePage(page: PDFPageProxy): Promise<RawItem[]> {
+export async function recognizePage(page: PDFPageProxy, signal?: AbortSignal): Promise<RawItem[]> {
+  signal?.throwIfAborted();
   const size = page.getViewport({ scale: 1 });
   const scale = Math.min(3, Math.sqrt(12_000_000 / (size.width * size.height)));
   const viewport = page.getViewport({ scale });
@@ -10,8 +11,17 @@ export async function recognizePage(page: PDFPageProxy): Promise<RawItem[]> {
   canvas.width = Math.ceil(viewport.width);
   canvas.height = Math.ceil(viewport.height);
   try {
-    await page.render({ canvasContext: canvas.getContext('2d')!, viewport }).promise;
+    const task = page.render({ canvasContext: canvas.getContext('2d')!, viewport });
+    const cancel = () => task.cancel();
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      await task.promise;
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+    }
+    signal?.throwIfAborted();
     const result = await api.ocr.recognize(canvas.toDataURL('image/png'));
+    signal?.throwIfAborted();
     return result.lines.flatMap((line) => {
       // Vision's word boxes may touch. Keep recognized whitespace instead of guessing it from gaps.
       const complete = line.words.length && line.words.map((w) => w.text).join(' ').replace(/\s+/g, ' ').trim() === line.text.replace(/\s+/g, ' ').trim();

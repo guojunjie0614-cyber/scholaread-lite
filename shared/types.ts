@@ -43,7 +43,13 @@ export interface Block {
   latex?: string;
   latexVerified?: boolean;
   /** Retain single-equation reviews when complete source geometry joins several equations. */
-  formulaReviews?: { eqNo: string; latex: string; latexVerified: boolean; latexSource?: LatexSource }[];
+  formulaReviews?: {
+    eqNo: string;
+    latex: string;
+    latexVerified: boolean;
+    latexSource?: LatexSource;
+    source?: Pick<Block, 'text' | 'crop'>;
+  }[];
   source?: 'native' | 'ocr';
   confidence?: number;
   analysisVersion?: number;
@@ -107,17 +113,23 @@ export interface Progress {
   page: number;
   scroll: number;
   mode: 'reflow' | 'faithful';
+  /** Optional for libraries created before within-page resume was supported. */
+  anchor?: { pageFraction: number; blockId?: string; blockKey?: string; blockFraction?: number; gap?: number };
 }
 
 export interface ProviderConfig {
   baseUrl?: string;
   apiKey?: string;
+  /** Origin explicitly associated with this credential; absent on legacy installs. */
+  apiKeyOrigin?: string;
   model?: string;
   endpoint?: string;
   temperature?: number;
   api?: 'chat-completions' | 'responses';
   reasoningEffort?: 'default' | 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 }
+
+export type ProviderLookupConfig = Pick<ProviderConfig, 'baseUrl' | 'apiKey' | 'apiKeyOrigin'>;
 
 export interface ProviderModel {
   id: string;
@@ -211,9 +223,18 @@ export interface LibraryImportResult extends LibraryImportProgress {
   sources?: LibraryImportLocation[];
 }
 
+export interface ManualImportResult {
+  imported: number;
+  duplicates: number;
+  repaired: number;
+  failed: number;
+  firstId: string | null;
+  firstIssue: string | null;
+}
+
 export interface PaperMetadataChange {
   id: string;
-  patch: Partial<Pick<Paper, 'year' | 'venue'>>;
+  patch: Partial<Pick<Paper, 'title' | 'authors' | 'year' | 'venue' | 'doi' | 'abstract'>>;
 }
 
 export interface LiteApi {
@@ -236,8 +257,7 @@ export interface LiteApi {
     list(): Promise<Paper[]>;
     onMetadataChange(listener: (change: PaperMetadataChange) => void): () => void;
     get(id: string): Promise<Paper | null>;
-    importFile(collectionIds?: string[]): Promise<Paper | null>;
-    importPath(filePath: string, collectionIds?: string[]): Promise<Paper>;
+    importFiles(collectionIds?: string[], filePaths?: string[], onFirst?: (paper: Paper) => void): Promise<ManualImportResult | null>;
     opened(id: string): Promise<Paper>;
     addTags(ids: string[], tags: string[]): Promise<Paper[]>;
     setStatus(ids: string[], status: ReadingStatus): Promise<Paper[]>;
@@ -285,7 +305,7 @@ export interface LiteApi {
     set(patch: DeepPartial<Settings>): Promise<Settings>;
     providers(): Promise<ProviderInfo[]>;
     magpieModels(baseUrl: string): Promise<ProviderModel[]>;
-    providerModels(provider: string, config: { baseUrl?: string; apiKey?: string }): Promise<ProviderModel[]>;
+    providerModels(provider: string, config: ProviderLookupConfig): Promise<ProviderModel[]>;
   };
   translate: {
     cached(texts: string[], target: string): Promise<(CachedTranslation | null)[]>;

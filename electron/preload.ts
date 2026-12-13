@@ -5,7 +5,9 @@ import type {
   Note,
   Paper,
   PaperMetadataChange,
+  ManualImportResult,
   Progress,
+  ProviderLookupConfig,
   Settings,
   DeepPartial,
   OcrResult,
@@ -29,6 +31,8 @@ import type {
 
 const invoke = <T>(channel: string, ...args: unknown[]): Promise<T> =>
   ipcRenderer.invoke(channel, ...args) as Promise<T>;
+
+let importTicket = 0;
 
 const api = {
   chat: {
@@ -77,9 +81,18 @@ const api = {
       return () => ipcRenderer.removeListener('papers:metadata-changed', handle);
     },
     get: (id: string) => invoke<Paper | null>('papers:get', id),
-    importFile: (collectionIds?: string[]) => invoke<Paper | null>('papers:import', collectionIds),
-    importPath: (filePath: string, collectionIds?: string[]) =>
-      invoke<Paper>('papers:importPath', filePath, collectionIds),
+    importFiles: async (collectionIds?: string[], filePaths?: string[], onFirst?: (paper: Paper) => void) => {
+      const ticket = onFirst ? ++importTicket : undefined;
+      const ready = (_event: Electron.IpcRendererEvent, id: number, paper: Paper) => {
+        if (id === ticket) onFirst?.(paper);
+      };
+      if (onFirst) ipcRenderer.on('papers:import-first', ready);
+      try {
+        return await invoke<ManualImportResult | null>('papers:import', collectionIds, filePaths, ticket);
+      } finally {
+        if (onFirst) ipcRenderer.removeListener('papers:import-first', ready);
+      }
+    },
     opened: (id: string) => invoke<Paper>('papers:opened', id),
     addTags: (ids: string[], tags: string[]) => invoke<Paper[]>('papers:addTags', ids, tags),
     setStatus: (ids: string[], status: ReadingStatus) => invoke<Paper[]>('papers:setStatus', ids, status),
@@ -133,7 +146,7 @@ const api = {
     set: (patch: DeepPartial<Settings>) => invoke<Settings>('settings:set', patch),
     providers: () => invoke<ProviderInfo[]>('settings:providers'),
     magpieModels: (baseUrl: string) => invoke<ProviderModel[]>('settings:magpieModels', baseUrl),
-    providerModels: (provider: string, config: { baseUrl?: string; apiKey?: string }) =>
+    providerModels: (provider: string, config: ProviderLookupConfig) =>
       invoke<ProviderModel[]>('settings:providerModels', provider, config),
   },
   translate: {

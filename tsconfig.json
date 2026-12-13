@@ -5,7 +5,8 @@
     "moduleResolution": "Bundler",
     "jsx": "react-jsx",
     "strict": true,
-    "noUnusedLocals": false,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
     "skipLibCheck": true,
     "esModuleInterop": true,
     "allowSyntheticDefaultImports": true,
@@ -16,5 +17,5 @@
     "paths": { "@/*": ["renderer/src/*"], "@shared/*": ["shared/*"] },
     "noEmit": true
   },
-  "include": ["electron/**/*.ts", "shared/**/*.ts", "renderer/src/**/*.ts", "renderer/src/**/*.tsx"]
+  "include": ["vite.config.ts", "electron/**/*.ts", "shared/**/*.ts", "renderer/src/**/*.ts", "renderer/src/**/*.tsx"]
 }

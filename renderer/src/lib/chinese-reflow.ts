@@ -44,12 +44,19 @@ export function restoreCachedReflow(blocks: Block[], hits: (CachedTranslation | 
 
 /** Count usable translations on this page; unresolved body-source blocks remain in the denominator. */
 export function translationPageProgress(blocks: Block[], page: number, translated: TranslatedBlocks, states: Record<string, TranslationBlockState>) {
-  const list = translatableBlocks(blocks).filter(block => block.page === page);
-  const untranslated = blocks.filter(block => block.page === page && isUntranslatedSourceContent(block)).length;
-  const complete = list.filter(block => translated[block.id]?.source === translationSource(block) && translated[block.id].text.trim());
-  const restored = complete.filter(block => translated[block.id].restored).length;
-  const failed = list.filter(block => !complete.includes(block) && states[block.id]?.status === 'failed').length;
-  return { total: list.length + untranslated, done: complete.length, restored, completed: complete.length - restored, failed, untranslated };
+  let total = 0, done = 0, restored = 0, failed = 0, untranslated = 0;
+  for (const block of blocks) {
+    if (block.page !== page) continue;
+    if (block.sourceTextFallback && isUntranslatedSourceContent(block)) { untranslated++; continue; }
+    if (!isTranslatableContent(block)) continue;
+    total++;
+    const value = translated[block.id];
+    if (value?.text.trim() && value.source === translationSource(block)) {
+      done++;
+      if (value.restored) restored++;
+    } else if (states[block.id]?.status === 'failed') failed++;
+  }
+  return { total: total + untranslated, done, restored, completed: done - restored, failed, untranslated };
 }
 
 /** A one-block retry cannot mark the rest of its page ready. */
@@ -91,7 +98,7 @@ export async function prepareChineseReflow(
   const stopped = () => Boolean(options.signal?.aborted || options.cancelled());
   for (const block of selected) {
     const value = existing[block.id];
-    if (value?.source === translationSource(block) && value.text.trim()) result[block.id] = value;
+    if (value?.text.trim() && value.source === translationSource(block)) result[block.id] = value;
   }
   const byPage = new Map<number, Block[]>();
   for (const block of blocks.filter(block => isTranslatableContent(block) || isUntranslatedSourceContent(block))) {
@@ -109,15 +116,13 @@ export async function prepareChineseReflow(
     options.onBlockState?.(block.id, state);
   };
   for (const block of selected) {
-    if (result[block.id]) updateState(block, { status: 'succeeded', attempts: states[block.id]?.attempts ?? 0 });
-    else if (states[block.id]?.status === 'failed') failed.set(block.id, states[block.id].error ?? '段落翻译失败');
+    if (result[block.id]) {
+      if (states[block.id]?.status !== 'succeeded') updateState(block, { status: 'succeeded', attempts: states[block.id]?.attempts ?? 0 });
+    } else if (states[block.id]?.status === 'failed') failed.set(block.id, states[block.id].error ?? '段落翻译失败');
   }
   const publishedReady = new Set<number>();
   const concurrency = Math.max(1, Math.floor(options.concurrency ?? 4));
   const backgroundLimit = concurrency > 1 ? concurrency - 1 : 1;
-  const currentPage = () => options.getCurrentPage?.() ?? selected[0]?.page ?? 1;
-  const inWindow = (block: Block) => options.scope !== 'reading' || Math.abs(block.page - currentPage()) <= 1;
-  const visibleIds = () => new Set(options.getVisibleBlockIds?.() ?? selected.filter(block => block.page === currentPage()).map(block => block.id));
   const priorityOf = (batch: Block[], visible: Set<string>): TranslationPriority => batch.some(block => visible.has(block.id)) ? 'visible' : 'background';
   const total = selected.length + blocks.filter(isUntranslatedSourceContent).length;
   const progress = () => options.onProgress(Object.keys(result).length, total);
@@ -231,9 +236,12 @@ export async function prepareChineseReflow(
       if (settled) return;
       if (stopped()) { finish(); return; }
       clearTimeout(retryTimer);
-      const visible = visibleIds();
+      // Snapshot the viewport once per pump. The callback reads DOM geometry;
+      // it is expensive and must stay consistent while sorting this batch.
+      const page = options.getCurrentPage?.() ?? selected[0]?.page ?? 1;
+      const inWindow = (block: Block) => options.scope !== 'reading' || Math.abs(block.page - page) <= 1;
+      const visible = new Set(options.getVisibleBlockIds?.() ?? selected.filter(block => block.page === page).map(block => block.id));
       const viewportOrder = new Map([...visible].map((id, index) => [id, index]));
-      const page = currentPage();
       const readingBody = (block: Block) => ['p', 'h2', 'h3'].includes(block.kind);
       const readingEnd = Math.max(-1, ...selected.filter(block => block.page === page && (visible.has(block.id) || result[block.id])).map(block => block.ord));
       const rank = (block: Block) => visible.has(block.id) && readingBody(block) ? 0
@@ -256,8 +264,8 @@ export async function prepareChineseReflow(
       const candidates = () => selected.filter(block => !result[block.id] && !failed.has(block.id) && !inFlight.has(block.id) && inWindow(block) && (states[block.id]?.retryAt ?? 0) <= Date.now())
         .sort((a, b) => rank(a) - rank(b)
           || (visible.has(a.id) && visible.has(b.id) ? viewportOrder.get(a.id)! - viewportOrder.get(b.id)! : 0)
-          || Math.abs(a.page - currentPage()) - Math.abs(b.page - currentPage())
-          || (a.page < currentPage() ? 1 : 0) - (b.page < currentPage() ? 1 : 0)
+          || Math.abs(a.page - page) - Math.abs(b.page - page)
+          || (a.page < page ? 1 : 0) - (b.page < page ? 1 : 0)
           || a.page - b.page || a.ord - b.ord);
       while (true) {
         const waiting = candidates();

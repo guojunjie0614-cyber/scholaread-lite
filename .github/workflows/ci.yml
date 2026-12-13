@@ -1,0 +1,58 @@
+name: Desktop checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+# OpenUI Lang Core's dependency installation hook runs even with npm --offline.
+env:
+  OPENUI_TELEMETRY_DISABLED: '1'
+  DO_NOT_TRACK: '1'
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - name: Exercise the development launcher before any production build
+        run: npm run test:dev
+      - name: Check types, generated prompt, regressions and production renderer
+        run: npm run check
+      - name: Exercise missing-preload recovery and Reader in headless Electron
+        if: runner.os == 'Linux'
+        run: |
+          npm run test:startup
+          npm run test:reader
+      - name: Verify macOS local app packaging
+        if: runner.os == 'macOS'
+        run: |
+          node scripts/create-mac-app.mjs
+          test -x release/ScholarLite.app/Contents/MacOS/ScholarLite
+          test -s release/ScholarLite.app/Contents/Resources/ScholarLite.icns
+          test -L release/ScholarLite.app/Contents/Resources/app
+          /usr/bin/codesign --verify release/ScholarLite.app
+      - name: Ensure checks do not rewrite the checkout
+        run: |
+          git diff --exit-code HEAD
+          test -z "$(git ls-files --others --exclude-standard)"

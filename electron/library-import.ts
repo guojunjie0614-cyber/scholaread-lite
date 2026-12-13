@@ -5,10 +5,13 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import { setImmediate } from 'node:timers/promises';
-import { db, papers } from './db.js';
+import { db, papers, transaction } from './db.js';
 import { importClassification, type ImportCollectionNode } from './import-classification.js';
 import { paths, resolvePaperFile } from './paths.js';
-import { readPdfMetadata } from './pdf-metadata.js';
+import { inspectPdf } from './pdf-inspection.js';
+import { copyPdf, restorePdf } from './pdf-copy.js';
+import { createPdfIndex, fingerprintPdf } from './pdf-index.js';
+import { createInspectionLog } from './metadata-backfill.js';
 import type { LibraryImportLocation, LibraryImportProgress, LibraryImportResult, LibraryImportSource, PaperMeta } from '../shared/types.js';
 
 export interface ImportCandidate {
@@ -326,6 +329,8 @@ export async function importLibrary(source:LibraryImportSource, selectedPath:str
   const { candidates } = snapshot;
   const result:LibraryImportResult={total:candidates.length,processed:0,imported:0,skipped:0,failed:0,current:'',cancelled:false,issues};
   const sourceId=`${source}:${root}`;
+  const index = createPdfIndex();
+  const inspectionLog = source === 'folder' ? createInspectionLog(db) : null;
   // The old folder importer used a product name as its identity. Migrate those
   // records once so choosing the same folder through the generic entry skips it.
   if (source === 'folder') {
@@ -355,41 +360,46 @@ export async function importLibrary(source:LibraryImportSource, selectedPath:str
       if(candidate.failure) throw new Error(candidate.failure);
       const mapped=db.prepare('SELECT paper_id FROM library_import_items WHERE source_id=? AND item_key=?').get(sourceId,candidate.key) as {paper_id:string}|undefined;
       const existing=mapped ? papers.get(mapped.paper_id) : null;
-      if(existing && resolvePaperFile(existing.fileName)) {
+      const managed = existing && resolvePaperFile(existing.fileName);
+      if (existing && managed) {
+        await index.seedExisting(existing, managed, options.signal);
         result.skipped++;
       } else if(candidate.reason || !candidate.file || !await exists(candidate.file)) {
         result.skipped++; result.issues.push(`${candidate.title}：${candidate.reason || 'PDF 附件未下载或文件不存在'}${candidate.file ? `（${candidate.file}）` : ''}`);
       } else {
-        const handle=await fs.open(candidate.file,'r');
-        try {
-          const header=Buffer.alloc(1024); const {bytesRead}=await handle.read(header,0,header.length,0);
-          if(!header.subarray(0,bytesRead).includes(Buffer.from('%PDF-'))) throw new Error('文件内容不是 PDF');
-        } finally { await handle.close(); }
-        let meta=candidate.metadata;
-        if(source==='folder') {
-          try { meta=await readPdfMetadata(candidate.file,app.getAppPath()); }
-          catch(error) { result.issues.push(`${candidate.title}：PDF 元数据读取失败，已使用文件名（${message(error)}）`); }
-        }
-        if(options.signal?.aborted) { result.cancelled=true; break; }
-        if(existing) {
-          // Repair an imported record whose managed PDF was removed; preserve edits and notes.
-          copied=path.join(paths.library(),existing.fileName);
-          await fs.copyFile(candidate.file,copied);
+        const expected = existing && index.expected(existing.id);
+        if (existing && !expected) throw new Error('无法核对历史文件，已保留原文献和批注。请用「导入 PDF」单独导入。');
+        const fileName = `${randomUUID()}.pdf`;
+        const copy = await copyPdf(candidate.file, fileName, options.signal);
+        copied = copy.file;
+        // Validate the actual copy, not a source that may change while importing.
+        // Zotero remains authoritative for its own metadata and attachment identity.
+        const { input, digest } = await fingerprintPdf(copied, copy.info.size, options.signal);
+        if (existing && digest !== expected) throw new Error('文件内容已变化，已保留原文献和批注。请用「导入 PDF」单独导入。');
+        const local = await inspectPdf(input, app.getAppPath(), options.signal, source === 'folder' && !existing);
+        options.signal?.throwIfAborted();
+        if (existing) {
+          await restorePdf(copied, existing.fileName, options.signal, () => {
+            if (papers.get(existing.id)?.fileName !== existing.fileName) throw new Error('文献已删除，请重新导入');
+          });
+          await fs.rm(copied, { force: true });
         } else {
-          const fileName=`${randomUUID()}.pdf`; copied=path.join(paths.library(),fileName);
-          await fs.copyFile(candidate.file,copied);
-          // Creating a new paper and its source mapping is one unit; a failed PDF does not leave empty categories.
-          db.exec('SAVEPOINT import_paper');
-          try {
+          transaction(() => {
             const ids = importClassification(candidate.groups, snapshot.collections, sourceId);
-            papers.create({...meta,title:meta.title || candidate.title,fileName,tags:candidate.tags,collectionIds:ids,importSource:{sourceId,itemKey:candidate.key}});
-            db.exec('RELEASE import_paper');
-          } catch (error) { db.exec('ROLLBACK TO import_paper'); db.exec('RELEASE import_paper'); throw error; }
+            const meta = source === 'folder' ? local : candidate.metadata;
+            const paper = papers.create({
+              ...meta, title: meta.title || candidate.title, fileName, tags: candidate.tags,
+              collectionIds: ids, importSource: { sourceId, itemKey: candidate.key },
+            });
+            index.remember(paper.id, copy.info.size, digest);
+            inspectionLog?.markInspected(paper, copy.info);
+          });
         }
         copied=undefined; result.imported++;
       }
     } catch(error) {
-      if(copied) await fs.unlink(copied).catch(()=>{});
+      if (copied) await fs.rm(copied, { force: true });
+      if (options.signal?.aborted) { result.cancelled = true; break; }
       result.failed++; result.issues.push(`${candidate.title}：${message(error)}`);
     }
     result.processed++; notify();

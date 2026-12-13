@@ -1,12 +1,13 @@
 import { app, BrowserWindow, dialog, ipcMain, shell, nativeTheme } from 'electron';
 import fs from 'node:fs';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { watchImportOwner } from './import-owner.js';
+import { createManualImport } from './manual-import.js';
 import { db, blocks, notes, papers, progress, collections } from './db.js';
-import { guessFromFileName, lookupMeta } from './metadata.js';
-import { readPdfMetadata } from './pdf-metadata.js';
+import { lookupMeta } from './metadata.js';
+import { inspectPdf, preparePdfInspection, type PdfInput } from './pdf-inspection.js';
 import { createMetadataBackfill } from './metadata-backfill.js';
-import { resolvePaperFile, storePdf } from './paths.js';
+import { resolvePaperFile } from './paths.js';
 import { settings } from './settings.js';
 import { magpieModels, providerModels } from './magpie.js';
 import { recognizeFormula } from './formula-ocr.js';
@@ -20,21 +21,13 @@ import type {
   Block,
   Note,
   Paper,
+  PaperMetadataChange,
   Progress,
+  ProviderLookupConfig,
   FormulaSource,
   LatexSource,
   ReadingStatus,
 } from '../shared/types.js';
-
-/** 从 Finder 拖进来的文件名可能是百分号编码的，先还原成可读文本 */
-function decodeFileName(name: string): string {
-  if (!/%[0-9A-Fa-f]{2}/.test(name)) return name;
-  try {
-    return decodeURIComponent(name);
-  } catch {
-    return name;
-  }
-}
 
 const assertPaper = (id: unknown): string => {
   if (typeof id !== 'string' || !papers.get(id)) throw new Error(`文献不存在：${String(id)}`);
@@ -54,12 +47,13 @@ export function registerIpc() {
     }),
   );
   // ── 文献 ──────────────────────────────────────────────
-  const inspectPdf = (filePath: string) => readPdfMetadata(filePath, app.getAppPath());
-  const metadataBackfill = createMetadataBackfill({ db, store: papers, resolveFile: resolvePaperFile, inspect: inspectPdf,
-    onChange: change => {
-      for (const window of BrowserWindow.getAllWindows())
-        if (!window.isDestroyed()) window.webContents.send('papers:metadata-changed', change);
-    },
+  const inspect = (file: PdfInput, signal?: AbortSignal) => inspectPdf(file, app.getAppPath(), signal);
+  const onChange = (change: PaperMetadataChange) => {
+    for (const window of BrowserWindow.getAllWindows())
+      if (!window.isDestroyed()) window.webContents.send('papers:metadata-changed', change);
+  };
+  const metadataBackfill = createMetadataBackfill({
+    db, store: papers, resolveFile: resolvePaperFile, inspect, onChange,
   });
   ipcMain.handle('papers:list', () => {
     void metadataBackfill.run().catch(error => console.warn('文献元数据补全失败：', error));
@@ -67,65 +61,30 @@ export function registerIpc() {
   });
   ipcMain.handle('papers:get', (_e, id: string) => papers.get(id));
 
-  const importFromPath = async (source: string, collectionIds: string[] = []): Promise<Paper> => {
-    if (
-      !Array.isArray(collectionIds) ||
-      collectionIds.some((id) => typeof id !== 'string' || !collections.get(id))
-    )
-      throw new Error('导入分类不存在');
-    if (!/\.pdf$/i.test(source)) throw new Error('只支持 PDF 文件');
-    const guess = guessFromFileName(decodeFileName(path.basename(source)));
-
-    let pdfMeta = null as Awaited<ReturnType<typeof readPdfMetadata>> | null;
+  const importFiles = createManualImport({ inspect, markInspected: metadataBackfill.markInspected, onChange });
+  ipcMain.handle('papers:import', async (event, collectionIds: string[] = [], filePaths?: string[], ticket?: number) => {
+    const controller = new AbortController();
+    const dispose = watchImportOwner(event.sender, controller);
     try {
-      pdfMeta = await inspectPdf(source);
-    } catch (error) {
-      console.warn('PDF 元数据读取失败：', error instanceof Error ? error.message : error);
+      if (filePaths === undefined) {
+        preparePdfInspection(app.getAppPath());
+        const win = BrowserWindow.fromWebContents(event.sender);
+        const options: Electron.OpenDialogOptions = {
+          title: '导入 PDF',
+          properties: ['openFile', 'multiSelections'],
+          filters: [{ name: 'PDF', extensions: ['pdf'] }],
+        };
+        const picked = win ? await dialog.showOpenDialog(win, options) : await dialog.showOpenDialog(options);
+        if (picked.canceled || !picked.filePaths.length) return null;
+        filePaths = picked.filePaths;
+      }
+      const ready = (paper: Paper) => {
+        if (!event.sender.isDestroyed()) event.sender.send('papers:import-first', ticket, paper);
+      };
+      return await importFiles(filePaths, collectionIds, controller.signal, Number.isSafeInteger(ticket) ? ready : undefined);
+    } finally {
+      dispose();
     }
-
-    let meta = null as Awaited<ReturnType<typeof lookupMeta>>;
-    try {
-      if (!pdfMeta?.title || !pdfMeta.year || !pdfMeta.authors?.length)
-        meta = await lookupMeta({ doi: pdfMeta?.doi ?? guess.doi, arxivId: guess.arxivId });
-    } catch {
-      meta = null; // 元数据拿不到不影响导入
-    }
-
-    const id = randomUUID();
-    const fileName = storePdf(source, id);
-    try {
-      return papers.create({
-        collectionIds,
-        title: pdfMeta?.title || meta?.title || guess.title,
-        fileName,
-        authors: pdfMeta?.authors?.length ? pdfMeta.authors : meta?.authors ?? [],
-        year: pdfMeta?.year ?? meta?.year ?? null,
-        doi: pdfMeta?.doi ?? meta?.doi ?? guess.doi ?? null,
-        arxivId: meta?.arxivId ?? guess.arxivId ?? null,
-        venue: pdfMeta?.venue ?? meta?.venue ?? null,
-        abstract: meta?.abstract ?? null,
-      });
-    } catch (error) {
-      const copied = resolvePaperFile(fileName);
-      if (copied) fs.rmSync(copied);
-      throw error;
-    }
-  };
-
-  ipcMain.handle('papers:import', async (event, collectionIds?: string[]) => {
-    const win = BrowserWindow.fromWebContents(event.sender) ?? undefined;
-    const picked = await dialog.showOpenDialog(win!, {
-      title: '导入 PDF',
-      properties: ['openFile'],
-      filters: [{ name: 'PDF', extensions: ['pdf'] }],
-    });
-    if (picked.canceled || !picked.filePaths.length) return null;
-    return importFromPath(picked.filePaths[0], collectionIds);
-  });
-
-  ipcMain.handle('papers:importPath', (_e, source: string, collectionIds?: string[]) => {
-    if (typeof source !== 'string' || !source) throw new Error('路径无效');
-    return importFromPath(source, collectionIds);
   });
 
   ipcMain.handle('papers:update', (_e, id: string, patch: Partial<Paper>) =>
@@ -268,7 +227,7 @@ export function registerIpc() {
     if (typeof baseUrl !== 'string') throw new Error('Magpie 网关地址必须是文本');
     return magpieModels(baseUrl);
   });
-  ipcMain.handle('settings:providerModels', (_e, provider: string, config: { baseUrl?: string; apiKey?: string }) => {
+  ipcMain.handle('settings:providerModels', (_e, provider: string, config: ProviderLookupConfig) => {
     if (typeof provider !== 'string' || !provider) throw new Error('服务提供方无效');
     return providerModels(provider, config ?? {});
   });

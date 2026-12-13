@@ -15,12 +15,13 @@ import { Readable } from 'node:stream';
 import { stopFormulaOcr } from './formula-ocr.js';
 import { stopChatAgents } from './chat/service.js';
 import { papers } from './db.js';
+import { devServerUrl, isDevPage } from './dev-server.js';
 import { registerIpc } from './ipc.js';
 import { initAppPaths, resolvePaperFile } from './paths.js';
 import { settings } from './settings.js';
 
 initAppPaths();
-const isDev = Boolean(process.env.VITE_DEV_SERVER_URL);
+const devUrl = devServerUrl(process.env, app.isPackaged);
 const appIcon = path.join(app.getAppPath(), 'assets/app-icon.png');
 protocol.registerSchemesAsPrivileged([
   {
@@ -67,20 +68,6 @@ function servePaper(request: Request): Response {
 function hardenSession() {
   const ses = session.defaultSession;
 
-  if (isDev) {
-    // Vite 的 HMR 客户端与 React Refresh 需要内联脚本和 ws 连接
-    ses.webRequest.onHeadersReceived((details, callback) => {
-      callback({
-        responseHeaders: {
-          ...details.responseHeaders,
-          'Content-Security-Policy': [
-            "default-src 'self' 'unsafe-inline' data: blob: slite:; script-src 'self' 'unsafe-inline' 'unsafe-eval'; connect-src 'self' ws://localhost:5273 http://localhost:5273 slite: data: blob:; worker-src 'self' blob:; img-src 'self' data: blob: slite:",
-          ],
-        },
-      });
-    });
-  }
-
   ses.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
   ses.setPermissionCheckHandler(() => false);
 }
@@ -119,7 +106,7 @@ function buildMenu() {
       label: '视图',
       submenu: [
         { role: 'reload', label: '重新加载' },
-        ...(isDev ? ([{ role: 'toggleDevTools', label: '开发者工具' }] as Electron.MenuItemConstructorOptions[]) : []),
+        ...(devUrl ? ([{ role: 'toggleDevTools', label: '开发者工具' }] as Electron.MenuItemConstructorOptions[]) : []),
         { type: 'separator' },
         { role: 'resetZoom', label: '实际大小' },
         { role: 'zoomIn', label: '放大' },
@@ -177,15 +164,16 @@ async function createWindow() {
   });
 
   mainWindow.webContents.on('will-navigate', (event, url) => {
-    const allowed = isDev ? url.startsWith(process.env.VITE_DEV_SERVER_URL!) : url.startsWith('file://');
+    const target = URL.parse(url);
+    const allowed = target && (devUrl ? isDevPage(target) : target.protocol === 'file:');
     if (!allowed) {
       event.preventDefault();
       if (/^https?:\/\//i.test(url)) void shell.openExternal(url);
     }
   });
 
-  if (isDev) {
-    await mainWindow.loadURL(process.env.VITE_DEV_SERVER_URL!);
+  if (devUrl) {
+    await mainWindow.loadURL(devUrl);
   } else {
     await mainWindow.loadFile(path.join(__dirname, '../dist/index.html'));
   }

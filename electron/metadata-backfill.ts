@@ -7,6 +7,24 @@ const METADATA_VERSION = 1;
 const RETRY_DELAY = 5 * 60 * 1000;
 type Store = Pick<typeof import('./db.js').papers, 'list' | 'get' | 'update'>;
 
+export function createInspectionLog(db: DatabaseSync) {
+  db.exec(`CREATE TABLE IF NOT EXISTS paper_metadata_attempts (
+    paper_id TEXT PRIMARY KEY REFERENCES papers(id) ON DELETE CASCADE,
+    file_signature TEXT NOT NULL, version INTEGER NOT NULL,
+    outcome TEXT NOT NULL, retry_after INTEGER NOT NULL DEFAULT 0
+  )`);
+  const record = db.prepare(`INSERT INTO paper_metadata_attempts(paper_id,file_signature,version,outcome,retry_after)
+    VALUES(?,?,?,?,?) ON CONFLICT(paper_id) DO UPDATE SET file_signature=excluded.file_signature,
+    version=excluded.version,outcome=excluded.outcome,retry_after=excluded.retry_after`);
+  return {
+    record,
+    markInspected(paper: Paper, info: { size: number; mtimeMs: number }) {
+      const signature = JSON.stringify([paper.fileName, info.size, info.mtimeMs]);
+      record.run(paper.id, signature, METADATA_VERSION, 'imported', 0);
+    },
+  };
+}
+
 /** Enrichment never gates opening the library, and an unchanged PDF is only parsed once. */
 export function createMetadataBackfill({ db, store, resolveFile, inspect, onChange, onError = console.warn, now = Date.now }: {
   db: DatabaseSync;
@@ -17,14 +35,7 @@ export function createMetadataBackfill({ db, store, resolveFile, inspect, onChan
   onError?: (message: string) => void;
   now?: () => number;
 }) {
-  db.exec(`CREATE TABLE IF NOT EXISTS paper_metadata_attempts (
-    paper_id TEXT PRIMARY KEY REFERENCES papers(id) ON DELETE CASCADE,
-    file_signature TEXT NOT NULL, version INTEGER NOT NULL,
-    outcome TEXT NOT NULL, retry_after INTEGER NOT NULL DEFAULT 0
-  )`);
-  const record = db.prepare(`INSERT INTO paper_metadata_attempts(paper_id,file_signature,version,outcome,retry_after)
-    VALUES(?,?,?,?,?) ON CONFLICT(paper_id) DO UPDATE SET file_signature=excluded.file_signature,
-    version=excluded.version,outcome=excluded.outcome,retry_after=excluded.retry_after`);
+  const { record, markInspected } = createInspectionLog(db);
   let running: Promise<void> | undefined;
   const enrich = async () => {
     await setImmediate();
@@ -65,6 +76,7 @@ export function createMetadataBackfill({ db, store, resolveFile, inspect, onChan
     }
   };
   return {
+    markInspected,
     run(): Promise<void> {
       return running ??= enrich().finally(() => { running = undefined; });
     },

@@ -1,4 +1,4 @@
-import type { RawItem } from './analyze';
+import type { RawItem } from './text-layout';
 import type { Drawing, Rect } from './regions';
 import { parseCaption } from './captions';
 
@@ -7,7 +7,7 @@ export interface AlgorithmRegion extends Rect {
   /** Search/AI material is retained independently from the faithful displayed crop. */
   text: string;
 }
-interface TextLine extends Rect { text: string; }
+interface TextLine extends Rect { text: string; items?: RawItem[]; }
 const NUMBER = /^\s*(\d+)\s*[:.)：]?\s+/;
 const CONTROL = /^\s*(?:\d+\s*[:.)：]?\s*)?(?:for|while|if|else|end|return|repeat|until)\b/i;
 const ALGORITHM_HEADING = /^(?:Algorithm|算法)\s*\d+(?:[.:：]|\s)/i;
@@ -28,6 +28,40 @@ const inside = (item: RawItem, box: Rect) => {
   const y = ((item.top ?? item.y - item.h * .82) + (item.bottom ?? item.y + item.h * .22)) / 2;
   return x >= box.x0 && x <= box.x1 && y >= box.y0 && y <= box.y1;
 };
+
+// Unruled listings need typographic *and* syntactic evidence. Never infer a
+// code crop from monospaced captions, equations, dialogue or a lone keyword.
+function collectListings(lines: TextLine[], middle: number, body: number, drawings: Drawing[], regions: AlgorithmRegion[]) {
+  const hasReturn = (line: TextLine) => /^return\s+\S/.test(line.text);
+  if (!lines.some(hasReturn)) return;
+  const mono = /courier|nimbusmon|mono|consolas|cmi?tt/i;
+  // Only unambiguous columns; a spanning heading interrupts both runs.
+  const columns = [lines.filter(line => line.x0 < middle), lines.filter(line => line.x1 >= middle)];
+  for (const column of columns) {
+    const run: TextLine[] = [];
+    const finish = () => {
+      if (run.length < 6 || !run.some(hasReturn) ||
+        !run.some(line => /^(?:def|function|for|while|if)\b.*[:{]$/.test(line.text))) return;
+      const x0 = Math.min(...run.map(line => line.x0)), x1 = Math.max(...run.map(line => line.x1));
+      const y0 = run[0].y0, y1 = run.at(-1)!.y1;
+      if (!run.some(line => line.x0 - x0 > body * .6)) return;
+      const overlaps = (box: Rect) => box.x1 > x0 && box.x0 < x1 && box.y1 > y0 && box.y0 < y1;
+      // Tiny strokes (e.g. a drawn underscore) are glyphs, not a panel boundary.
+      if (regions.some(overlaps) || drawings.some(d => overlaps(d) && (d.x1 - d.x0 >= body || d.y1 - d.y0 >= body))) return;
+      regions.push({ x0, x1, y0, y1, label: '', text: run.map(line => line.text).join('\n') });
+    };
+    for (const line of column) {
+      const matches = (line.x1 <= middle || line.x0 >= middle) && line.items?.length &&
+        line.items.every(item => !item.str.trim() || mono.test(item.font));
+      const prev = run.at(-1);
+      if (!matches || prev && (line.y0 - prev.y1 > body * 3 || prev.y1 - line.y0 > body * .4)) {
+        finish(); run.length = 0;
+      }
+      if (matches) run.push(line);
+    }
+    finish();
+  }
+}
 
 /** Recognize ruled algorithm panels before their line numbers can bias columns. */
 export function identifyAlgorithms(
@@ -99,6 +133,7 @@ export function identifyAlgorithms(
       x1: Math.max(...members.map(line => line.x1)), y1: Math.max(...members.map(line => line.y1)) };
     regions.push({ ...box, label: heading.text.match(/^(?:Algorithm|算法)\s*\d+/i)![0], text });
   }
+  collectListings(pageLines, middle, body, drawings, regions);
   return regions;
 }
 

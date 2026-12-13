@@ -4,8 +4,10 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { pathToFileURL, fileURLToPath } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { createRequire } from 'node:module';
+import { buildPdfWorker, pdfDocument } from './fixtures/pdf.mjs';
 const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'..');
 const temporary=await fs.mkdtemp(path.join(os.tmpdir(),'scholarlite-import-'));
 const profile=path.join(temporary,'app');
@@ -42,7 +44,7 @@ try {
     INSERT INTO itemAttachments VALUES(2,1,'storage:paper.pdf','application/pdf'),(5,4,'storage:missing.pdf','application/pdf'),(7,6,'storage:deleted.pdf','application/pdf'),(9,8,'storage:bad.pdf','application/pdf'),(10,1,'storage:supplement.pdf','application/pdf');
     INSERT INTO deletedItems VALUES(6);
   `);
-  for(const [key,name,content] of [['PDFONE','paper.pdf','%PDF-1.7\noriginal fixture'],['PDFTWO','supplement.pdf','%PDF-1.7\nsupplement fixture'],['PDFBAD','bad.pdf','Not a PDF']]) {
+  for(const [key,name,content] of [['PDFONE','paper.pdf',pdfDocument('original fixture')],['PDFTWO','supplement.pdf',pdfDocument('supplement fixture')],['PDFBAD','bad.pdf','Not a PDF']]) {
     await fs.mkdir(path.join(zotero,'storage',key),{recursive:true});
     await fs.writeFile(path.join(zotero,'storage',key,name),content);
   }
@@ -50,16 +52,24 @@ try {
   const stubs={
     electron:`export const app={getPath:()=>${JSON.stringify(profile)},getAppPath:()=>${JSON.stringify(root)}};`,
     'node:os':`export default {homedir:()=>${JSON.stringify(path.join(temporary,'home'))}};`,
-    'node:fs/promises':`import actual from 'node:fs/promises'; export default {...actual,readdir:async (...args)=>{if(globalThis.importUnreadable===args[0])throw new Error('fixture permission denied');return actual.readdir(...args);}};`,
-    './pdf-metadata.js':`export const readPdfMetadata=async file=>({title:'Metadata '+file.split('/').pop(),authors:['Test Author'],year:2024});`,
+    'node:fs/promises':`import actual from 'node:fs/promises'; export const stat=actual.stat, lstat=actual.lstat, readFile=actual.readFile; export default {
+      ...actual,
+      readdir:async (...args)=>{if(globalThis.importUnreadable===args[0])throw new Error('fixture permission denied');return actual.readdir(...args);},
+      copyFile:async (...args)=>{
+        await globalThis.beforeImportCopy?.(...args);
+        await actual.copyFile(...args);
+        globalThis.afterImportCopy?.(...args);
+      },
+    };`,
   };
-  const bundle=path.join(temporary,'test.mjs');
-  await build({stdin:{contents:"export * from './electron/library-import.ts'; export {db,papers,collections} from './electron/db.ts';",resolveDir:root},bundle:true,platform:'node',format:'esm',outfile:bundle,
+  const bundle=path.join(temporary,'test.cjs');
+  await build({stdin:{contents:"export * from './electron/library-import.ts'; export {db,papers,collections,notes,progress} from './electron/db.ts';",resolveDir:root},bundle:true,platform:'node',format:'cjs',outfile:bundle,
     plugins:[{name:'isolated-library-import',setup(builder){
       builder.onResolve({filter:/.*/},args=>args.namespace!=='test' && args.path in stubs?{path:args.path,namespace:'test'}:undefined);
       builder.onLoad({filter:/.*/,namespace:'test'},args=>({contents:stubs[args.path],loader:'js'}));
     }}]});
-  const {importLibrary,discoverZoteroLibraries,discoverLibraries,importDiscoveredLibraries,db,papers,collections}=await import(pathToFileURL(bundle)); target=db;
+  await buildPdfWorker(temporary, root);
+  const {importLibrary,discoverZoteroLibraries,discoverLibraries,importDiscoveredLibraries,db,papers,collections,notes,progress}=createRequire(import.meta.url)(bundle); target=db;
   const fakeProfile=path.join(temporary,'home/Library/Application Support/Zotero/Profiles/test.default');
   await fs.mkdir(fakeProfile,{recursive:true});
   await fs.writeFile(path.join(fakeProfile,'prefs.js'),`user_pref("extensions.zotero.useDataDir", true);\nuser_pref("extensions.zotero.dataDir", ${JSON.stringify(zotero)});`);
@@ -102,11 +112,28 @@ try {
   assert.equal(collections.get(digital.id).name,'My Digital','local rename is preserved');
   assert.equal(collections.list().length,4,'source changes do not sync during a skipped import');
   // Recreating a deleted target record or missing managed PDF remains resumable.
-  await fs.unlink(path.join(profile,'library',article.fileName));
+  const existingCopy = path.join(profile,'library',article.fileName);
+  const articleKey = db.prepare('SELECT item_key FROM library_import_items WHERE paper_id=?').get(article.id).item_key;
+  const attachment = articleKey === '1:PDFONE'
+    ? path.join(zotero,'storage','PDFONE','paper.pdf') : path.join(zotero,'storage','PDFTWO','supplement.pdf');
+  const original = await fs.readFile(attachment, 'utf8');
+  notes.create({ paperId: article.id, body: 'Note for the original attachment' });
+  progress.set(article.id, { page: 1, scroll: 107, mode: 'faithful' });
+  const state = () => [papers.get(article.id), notes.list(article.id), progress.get(article.id)];
+  const saved = state();
+  await fs.unlink(existingCopy);
+  await fs.writeFile(attachment, original.replace('fixture', 'changed')); // same length, still valid
+  const changed = await importLibrary('zotero', zotero);
+  assert.equal(changed.imported, 0);
+  assert.match(changed.issues.join('\n'), /文件内容已变化/);
+  await assert.rejects(fs.access(existingCopy));
+  assert.deepEqual(state(), saved);
+  await fs.writeFile(attachment, original);
   const repair=await importLibrary('zotero',zotero);
   assert.equal(repair.imported,1); assert.equal(papers.list().length,2);
   assert.equal(papers.get(article.id).id,article.id);
-  await fs.access(path.join(profile,'library',article.fileName));
+  assert.equal(await fs.readFile(existingCopy, 'utf8'), original);
+  assert.deepEqual(state(), saved);
   const removed=papers.list().find(p=>p.id!==article.id); papers.remove(removed.id);
   const resumed=await importLibrary('zotero',zotero);
   assert.equal(resumed.imported,1); assert.equal(papers.list().length,2);
@@ -118,8 +145,8 @@ try {
 
   // A creation error removes only the just-copied PDF; the next item can still succeed.
   await fs.mkdir(path.join(folder,'Topics','SRAM'),{recursive:true});
-  await fs.writeFile(path.join(folder,'Topics','SRAM','a.pdf'),'%PDF-1.7\na');
-  await fs.writeFile(path.join(folder,'Topics','SRAM','b.PDF'),'%PDF-1.7\nb');
+  await fs.writeFile(path.join(folder,'Topics','SRAM','a.pdf'),pdfDocument('a', 1, 'Metadata a.pdf'));
+  await fs.writeFile(path.join(folder,'Topics','SRAM','b.PDF'),pdfDocument('b', 1, 'Metadata b.PDF'));
   db.exec(`CREATE TEMP TRIGGER reject_import BEFORE INSERT ON papers WHEN NEW.title='Metadata a.pdf' BEGIN SELECT RAISE(ABORT,'fixture write failure'); END;`);
   const before=(await fs.readdir(path.join(profile,'library'))).length;
   const partial=await importLibrary('folder',folder);
@@ -129,6 +156,20 @@ try {
   const retry=await importLibrary('folder',folder);
   assert.equal(retry.imported,1); assert.equal(retry.skipped,1);
   assert.ok(papers.list().some(p=>p.title==='Metadata a.pdf'&&p.year===2024));
+  const folderPaper = papers.list().find(p=>p.title==='Metadata a.pdf');
+  const folderCopy = path.join(profile, 'library', folderPaper.fileName);
+  const folderSource = path.join(folder, 'Topics', 'SRAM', 'a.pdf');
+  const folderBefore = await fs.readFile(folderSource, 'utf8');
+  await fs.unlink(folderCopy);
+  await fs.writeFile(folderSource, pdfDocument('x', 1, 'Metadata a.pdf'));
+  const different = await importLibrary('folder', folder);
+  assert.deepEqual([different.imported, different.failed, different.skipped], [0, 1, 1]);
+  assert.match(different.issues[0], /文件内容已变化/);
+  await assert.rejects(fs.access(folderCopy));
+  assert.deepEqual(papers.get(folderPaper.id), folderPaper);
+  await fs.writeFile(folderSource, folderBefore);
+  assert.equal((await importLibrary('folder', folder)).imported, 1);
+  assert.equal(await fs.readFile(folderCopy, 'utf8'), folderBefore);
   globalThis.importUnreadable=await fs.realpath(folder);
   await assert.rejects(importLibrary('folder',folder),/无法读取文献库文件夹/);
   globalThis.importUnreadable=await fs.realpath(path.join(folder,'Topics','SRAM'));
@@ -136,9 +177,46 @@ try {
   assert.equal(unreadableChild.failed,1);assert.equal(unreadableChild.processed,1);
   assert.match(unreadableChild.issues.join('\n'),/fixture permission denied/);
   delete globalThis.importUnreadable;
+  // A valid-looking header does not make a broken attachment readable.
+  const badZotero = path.join(zotero,'storage','PDFBAD','bad.pdf');
+  await fs.writeFile(badZotero, '%PDF-1.7\ntruncated');
+  const rejected = await importLibrary('zotero',zotero);
+  assert.equal(rejected.failed, 1);
+  assert.match(rejected.issues.join('\n'), /损坏|无法读取/);
+
+  const owner = path.join(temporary, 'owner'); await fs.mkdir(owner);
+  const ownedSource = path.join(owner, 'test.pdf');
+  await fs.writeFile(ownedSource, '%PDF-1.7\ntruncated');
+  const libraryFiles = () => fs.readdir(path.join(profile, 'library')).then(names => names.sort());
+  const previous = await libraryFiles();
+  assert.equal((await importLibrary('folder', owner)).failed, 1);
+  assert.deepEqual(await libraryFiles(), previous);
+  await fs.writeFile(ownedSource, pdfDocument('fixed'));
+
+  // Exclusive creation: a racing writer's file must be neither overwritten nor unlinked on failure.
+  let occupied;
+  globalThis.beforeImportCopy = async (_source, target) => {
+    occupied = target;
+    await fs.writeFile(target, 'other content', { flag: 'wx' });
+  };
+  assert.equal((await importLibrary('folder', owner)).failed, 1);
+  delete globalThis.beforeImportCopy;
+  assert.equal(await fs.readFile(occupied, 'utf8'), 'other content');
+  await fs.unlink(occupied);
+
+  const interrupted = new AbortController();
+  globalThis.afterImportCopy = () => interrupted.abort();
+  const stopped = await importLibrary('folder', owner, { signal: interrupted.signal });
+  delete globalThis.afterImportCopy;
+  assert.deepEqual([stopped.cancelled, stopped.failed, stopped.imported, stopped.processed], [true, 0, 0, 0]);
+  assert.deepEqual(await libraryFiles(), previous);
+  assert.equal((await importLibrary('folder', owner)).imported, 1);
+  assert.equal((await importLibrary('folder', owner)).skipped, 1);
+  assert.equal(await fs.readFile(ownedSource, 'utf8'), pdfDocument('fixed'));
+
   // Cancel after the first successful import, retaining it; resume imports only the remainder.
   const cancelRoot=path.join(temporary,'cancel'); await fs.mkdir(cancelRoot);
-  for(let i=0;i<3;i++) await fs.writeFile(path.join(cancelRoot,`${i}.pdf`),'%PDF-1.7\ncancel');
+  for(let i=0;i<3;i++) await fs.writeFile(path.join(cancelRoot,`${i}.pdf`),pdfDocument('cancel'));
   const controller=new AbortController();
   const cancelled=await importLibrary('folder',cancelRoot,{signal:controller.signal,onProgress:p=>{if(p.processed===1)controller.abort();}});
   assert.equal(cancelled.cancelled,true); assert.equal(cancelled.processed,1); assert.equal(cancelled.imported,1);
@@ -155,8 +233,8 @@ try {
   await fs.mkdir(path.join(documentRoot,'Papers'),{recursive:true});
   await fs.mkdir(path.join(documentRoot,'Scholaread'),{recursive:true});
   await fs.mkdir(path.join(documentRoot,'Private'),{recursive:true});
-  await fs.writeFile(path.join(documentRoot,'Papers','discovered.pdf'),'%PDF-1.7\nauto');
-  await fs.writeFile(path.join(documentRoot,'Private','not-a-library.pdf'),'%PDF-1.7\nprivate');
+  await fs.writeFile(path.join(documentRoot,'Papers','discovered.pdf'),pdfDocument('auto'));
+  await fs.writeFile(path.join(documentRoot,'Private','not-a-library.pdf'),pdfDocument('private'));
   await fs.symlink(path.join(documentRoot,'Papers'),path.join(documentRoot,'文献库'));
   const discovery={home:discoveryHome,roots:[discoveryHome,documentRoot]};
   const found=await discoverLibraries(discovery);
@@ -175,7 +253,7 @@ try {
   await fs.mkdir(nested);
   fixture.prepare('VACUUM INTO ?').run(path.join(nested,'zotero.sqlite'));
   await fs.cp(path.join(zotero,'storage'),path.join(nested,'storage'),{recursive:true});
-  await fs.writeFile(path.join(documentRoot,'Papers','alongside.pdf'),'%PDF-1.7\nalongside');
+  await fs.writeFile(path.join(documentRoot,'Papers','alongside.pdf'),pdfDocument('alongside'));
   const nestedSources=await discoverLibraries(discovery);
   const canonicalPapers=await fs.realpath(path.join(documentRoot,'Papers'));
   const canonicalNested=await fs.realpath(nested);
@@ -192,7 +270,7 @@ try {
   const cancelledDiscovery=await importDiscoveredLibraries({discovery,signal:cancelDiscovery.signal,onProgress:p=>{if(p.phase==='discovering')cancelDiscovery.abort();}});
   assert.equal(cancelledDiscovery.cancelled,true);assert.equal(cancelledDiscovery.imported,0);
   await assert.rejects(importLibrary('folder',profile),/自身/);
-  assert.equal(await fs.readFile(path.join(zotero,'storage','PDFONE','paper.pdf'),'utf8'),'%PDF-1.7\noriginal fixture');
+  assert.equal(await fs.readFile(path.join(zotero,'storage','PDFONE','paper.pdf'),'utf8'),pdfDocument('original fixture'));
   assert.equal(fixture.prepare('SELECT count(*) n FROM items').get().n,10);
   fixture.close();
   await assert.rejects(importLibrary('zotero',folder),/zotero.sqlite/);

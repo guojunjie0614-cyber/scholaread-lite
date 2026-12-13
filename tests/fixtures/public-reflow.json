@@ -1,0 +1,79 @@
+[
+  {
+    "id": "attention",
+    "url": "https://arxiv.org/pdf/1706.03762",
+    "sha256": "bdfaa68d8984f0dc02beaca527b76f207d99b666d31d1da728ee0728182df697",
+    "pages": 15,
+    "order": {
+      "3": ["Figure 1", "Encoder and Decoder Stacks", "An attention function"],
+      "4": ["3.2.1 Scaled Dot-Product Attention", "3.2.2 Multi-Head Attention"],
+      "6": ["Table 1", "Positional Encoding", "Why Self-Attention"]
+    },
+    "crops": [[3, "figure"], [4, "math", [230, 470, 380, 484]], [6, "table"], [13, "figure", [127, 116, 501, 286]]]
+  },
+  {
+    "id": "bert",
+    "url": "https://aclanthology.org/N19-1423.pdf",
+    "sha256": "987545ffb087f1ece898142c403a516baeabeb70ce19089397fac6f7db12c3d4",
+    "pages": 16,
+    "order": {
+      "1": ["Abstract", "Language model pre-training", "There are two existing strategies"],
+      "4": ["Masked LM", "Next Sentence Prediction"],
+      "12": ["Appendix for", "Additional Details for BERT"],
+      "16": ["Additional Ablation Studies", "The results are presented in Table 8"]
+    },
+    "crops": [[3, "figure"], [16, "figure", [80, 597, 80, 656]], [16, "table", [320, 184, 520, 285]]]
+  },
+  {
+    "id": "resnet",
+    "url": "https://arxiv.org/pdf/1512.03385",
+    "sha256": "1e0651b6810ecba34a3dbc5b5b0209226f889004607c1f203540a48d64e5a93a",
+    "pages": 12,
+    "order": {
+      "3": ["3.1. Residual Learning", "Identity Mapping by Shortcuts", "Network Architectures"],
+      "10": ["Object Detection Baselines", "PASCAL VOC", "Object Detection Improvements"]
+    },
+    "crops": [[1, "figure", [314, 236, 436, 282]], [3, "math", [130, 630, 190, 637]], [3, "math", [390, 269, 430, 276]]]
+  },
+  {
+    "id": "deepseek-v3",
+    "url": "https://arxiv.org/pdf/2412.19437",
+    "sha256": "812a3fd645c80725354de9d831a6785503007a60681461407f64e97305fa9330",
+    "pages": 53,
+    "order": { "1": ["DeepSeek-V3 Technical Report", "Abstract", "We present DeepSeek-V3"], "53": ["Figure 10", "Relative expert load"] },
+    "crops": [[1, "figure", [78, 555, 78, 639]], [9, "math"], [53, "figure"]]
+  },
+  {
+    "id": "gpt4",
+    "url": "https://arxiv.org/pdf/2303.08774",
+    "sha256": "c33a66dadca2388d7b172d6293b00dc32b71110c6f38fafe0d41112e61be7774",
+    "pages": 100,
+    "order": { "1": ["GPT-4 Technical Report", "Abstract", "1 Introduction"], "50": ["2.5 Disinformation"] },
+    "crops": [[6, "figure", [143, 332, 482, 404]], [50, "figure"], [100, "figure", [80, 83, 540, 493]]]
+  },
+  {
+    "id": "ccl-eval",
+    "url": "https://aclanthology.org/2024.ccl-3.8.pdf",
+    "sha256": "02671cb79cbd6fd98bf5042048864dc5d4788ae30172d8291930f6a1174f4e7a",
+    "pages": 8,
+    "order": {
+      "1": ["CCL24-Eval任务2系统报告", "摘要", "本文介绍了我们", "0.6461", "关键词", "System Report", "Abstract", "This paper introduces", "0.6461"],
+      "2": ["1 引言", "语义解析是指", "图 1", "意合图抽象表示"]
+    },
+    "corrupt": ["摘摘摘", "司司司", "任任任"],
+    "crops": [[2, "figure"], [3, "figure"]]
+  },
+  {
+    "id": "ccl-grammar",
+    "url": "https://aclanthology.org/2024.ccl-1.62.pdf",
+    "sha256": "e6521348328d93020f8196a80412adfbfc3178cb1975b04ae5207f470c4d0bc1",
+    "pages": 17,
+    "order": {
+      "1": ["中文文本纠错任务的评测", "摘要", "Large Language Models", "LLMs", "关键词", "Evaluation of large language models", "correction tasks", "Abstract", "have been extensively evaluated"],
+      "2": ["1 引言", "中文文本纠错任务主要包括"]
+    },
+    "metadata": ["穆玲玲", "崔佳佳"],
+    "corrupt": ["穆穆穆", "玲玲玲", "佳佳佳", "坌坡坲坧坥"],
+    "crops": [[9, "figure"]]
+  }
+]

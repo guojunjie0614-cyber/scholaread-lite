@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ProviderConfig, ProviderInfo, ProviderModel, Settings } from '@shared/types';
 import { modelReasoningLevels } from '@shared/model-reasoning';
+import { editProviderAddress, editProviderKey, isHttpProvider, PROVIDER_URLS } from '@shared/provider-endpoints';
 import { api } from '@/lib/api';
 import { Modal } from './Modal';
 import { IconBook, IconChevronDown, IconPanel, IconTranslate } from './icons';
@@ -99,6 +100,7 @@ function ProviderModelField({
   provider,
   baseUrl,
   apiKey,
+  apiKeyOrigin,
   needsKey,
   value,
   placeholder,
@@ -107,6 +109,7 @@ function ProviderModelField({
   provider: string;
   baseUrl?: string;
   apiKey?: string;
+  apiKeyOrigin?: string;
   needsKey: boolean;
   value: string;
   placeholder?: string;
@@ -127,8 +130,9 @@ function ProviderModelField({
     let cancelled = false;
     setLoading(true);
     setError('');
+    setModels([]);
     const timer = setTimeout(() => {
-      void api.settings.providerModels(provider, { baseUrl, apiKey }).then(result => {
+      void api.settings.providerModels(provider, { baseUrl, apiKey, apiKeyOrigin }).then(result => {
         if (!cancelled) {
           setModels(result);
           setLoading(false);
@@ -145,7 +149,7 @@ function ProviderModelField({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [provider, baseUrl, apiKey, revision, canFetch]);
+  }, [provider, baseUrl, apiKey, apiKeyOrigin, revision, canFetch]);
 
   return <div className="settings-field"><label htmlFor="translation-model">模型</label>
     <div className="gateway-model-control provider-model-control">
@@ -284,23 +288,24 @@ export function SettingsDialog({ settings, providers, onSave, onClose, onLibrary
             {info?.hint && <p>{info.hint}</p>}
           </div>
           {info?.needsBaseUrl && <div className="settings-field"><label htmlFor="translation-base">接口地址</label>
-            <input id="translation-base" type="url" value={active.baseUrl ?? ''} placeholder={activeId === 'magpie' ? 'http://127.0.0.1:3425/v1' : 'https://api.openai.com/v1'} spellCheck={false}
-              onChange={e => patchProvider({ baseUrl: e.target.value })} />
+            <input id="translation-base" type="url" value={active.baseUrl ?? ''} placeholder={isHttpProvider(activeId) ? PROVIDER_URLS[activeId] : ''} spellCheck={false}
+              onChange={e => patchProvider(editProviderAddress(activeId, active, e.target.value))} />
           </div>}
-          {activeId === 'deepl' && <div className="settings-field"><label htmlFor="translation-endpoint">DeepL 接口地址</label>
-            <input id="translation-endpoint" type="url" value={active.endpoint ?? 'https://api-free.deepl.com/v2/translate'} spellCheck={false}
-              onChange={e => patchProvider({ endpoint: e.target.value })} />
+          {(activeId === 'deepl' || activeId === 'google') && <div className="settings-field"><label htmlFor="translation-endpoint">{info?.label} 接口地址</label>
+            <input id="translation-endpoint" type="url" value={active.endpoint ?? PROVIDER_URLS[activeId]} spellCheck={false}
+              onChange={e => patchProvider(editProviderAddress(activeId, active, e.target.value))} />
           </div>}
           {info?.needsKey && <div className="settings-field"><label htmlFor="translation-key">API Key</label>
             <input id="translation-key" type="password" value={active.apiKey ?? ''} placeholder="输入 API Key" spellCheck={false} autoComplete="off"
-              onChange={e => patchProvider({ apiKey: e.target.value })} />
-            <p>密钥保存在本机，用于向所选服务验证请求。</p>
+              onChange={e => patchProvider(editProviderKey(active, e.target.value))} />
+            <p>密钥存本机，换协议、主机或端口需重填。</p>
           </div>}
           {['openai', 'deepseek', 'ollama'].includes(activeId) && (
             <ProviderModelField
               provider={activeId}
               baseUrl={active.baseUrl}
               apiKey={active.apiKey}
+              apiKeyOrigin={active.apiKeyOrigin}
               needsKey={Boolean(info?.needsKey)}
               value={active.model ?? ''}
               placeholder={info?.defaultModel}

@@ -1,21 +1,28 @@
 import type { PDFDocumentProxy, PDFPageProxy } from 'pdfjs-dist';
 import type { Block, BlockKind, TextRun } from '@shared/types';
-import { extractPageRegions, multiplyMatrices, transformRect, unionRects, type Rect, type PageRegion, type Drawing } from './regions';
+import { extractPageRegions, multiplyMatrices, transformRect, unionRects, xOverlap, type Rect, type PageRegion, type Drawing } from './regions';
 import { extractMathRegions } from './math';
 import { MATH_EXTENSION_FONT, MATH_FONT } from './math-fonts';
 import { extractTableNotes } from './table-notes';
+import { tableAboveCaption } from './table-grid';
+import { indexEntries } from './row-tracks';
 import { parseCaption, isProseCaptionReference, isWrappedProseMention } from './captions';
 import { matchFigurePlates, groupFigurePlateRows } from './figure-plates';
 import { identifyAlgorithms, identifyCodeFigures } from './algorithms';
 import { identifyAuthorPortraits } from './portraits';
-import { lineTextRuns, linesTextRuns, joinTextRuns, filterSubSpaceItems, splitTrailingAccentItems, spaceThreshold } from './inline-text';
-import { identifyFrontMatter, identifyPublicationHeaders, identifyRepeatedPublicationHeaders } from './front-matter';
+import { lineTextRuns, linesTextRuns, joinTextRuns } from './inline-text';
+import { identifyFrontMatter, identifyPublicationHeaders, identifyRepeatedPublicationHeaders, splitByline } from './front-matter';
 import { classifyReadingRoles } from './reading-roles';
-import { classifyReferences, endsReferenceSection, isBibliographicLine, isBibliographicEntryStart } from './references';
+import { classifyReferences, outlinedAppendix, endsReferenceSection, isBibliographicLine, isBibliographicEntryStart } from './references';
 import { isReferenceHeading } from '@shared/reading-content';
 import { composeDottedEquals, composeEquationNumbers, hasUnmappedGlyphs, recoverEncodedGlyphs, splitInterleavedMathRuns } from './glyph-recovery';
 import { createDocumentLexiconAccumulator, shouldKeepEndOfLineHyphen, type DocumentLexicon } from '@shared/english-lexicon';
-export const REFLOW_ENGINE_VERSION = 32;
+import { PageTextBuffer, type PageText } from './page-text';
+import { collapseOverprints, diagonalOverlayKey } from './native-text';
+import { bounds, bodySize, detectGutter, toLines, type Line, type RawItem } from './text-layout';
+
+export { detectGutter, type RawItem } from './text-layout';
+export const REFLOW_ENGINE_VERSION = 33;
 
 /** Running headers and floating figures must not interrupt an unfinished sentence. */
 export function orderFloatingContent<T extends Pick<Block, 'kind' | 'text' | 'readingRole'>>(blocks: T[]): T[] {
@@ -33,28 +40,6 @@ export function orderFloatingContent<T extends Pick<Block, 'kind' | 'text' | 're
     i++;
   }
   return [...headers, ...result];
-}
-export interface RawItem {
-  str: string;
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  bold: boolean;
-  italic?: boolean;
-  font: string;
-  top?: number;
-  bottom?: number;
-  confidence?: number;
-}
-
-interface Line extends Rect {
-  items: RawItem[];
-  text: string;
-  y: number;
-  size: number;
-  bold: boolean;
-  readingRole?: Block['readingRole'];
 }
 
 interface Paragraph extends Rect {
@@ -84,7 +69,9 @@ export interface AnalyzeOptions {
   documentLexicon?: DocumentLexicon;
   documentGutterRatio?: number | null;
   onPageGutter?: (gutterRatio: number | null) => void;
-  ocrPage?: (page: PDFPageProxy) => Promise<RawItem[]>;
+  /** Stop after the current PDF.js operation; in-flight native OCR may still finish. */
+  signal?: AbortSignal;
+  ocrPage?: (page: PDFPageProxy, signal?: AbortSignal) => Promise<RawItem[]>;
   onProgress?: (done: number, total: number) => void;
 }
 
@@ -93,182 +80,7 @@ const SECTION = /^(?:abstract|introduction|related work|background|methods?|meth
 const LIST = /^(?:[•‣▪◦■]|[-–—]\s|\d{1,2}[.)]\s|[a-z][.)]\s)/;
 const PUBLICATION_NOTICE = /©\s*\d{4}|\bcopyright\b|\bauthorized licensed use\b|\brestrictions apply\b|\b97[89](?:[- ]?\d){10,}|^arxiv:|^preprint\s+doi\b/i;
 const norm = (s: string) => s.replace(/\s+/g, ' ').trim();
-const bounds = (it: RawItem): Rect => ({ x0: it.x, y0: it.top ?? it.y - it.h * .82, x1: it.x + it.w, y1: it.bottom ?? it.y + it.h * .22 });
 const centerInside = (it: RawItem, r: Rect) => { const b = bounds(it), x = (b.x0 + b.x1) / 2, y = (b.y0 + b.y1) / 2; return x >= r.x0 && x <= r.x1 && y >= r.y0 && y <= r.y1; };
-const xOverlap = (a: Pick<Rect, 'x0' | 'x1'>, b: Pick<Rect, 'x0' | 'x1'>) => Math.max(0, Math.min(a.x1, b.x1) - Math.max(a.x0, b.x0));
-function bodySize(items: RawItem[]): number {
-  const hist = new Map<number, number>();
-  for (const it of items) {
-    if (!it.str.trim())
-      continue;
-    const size = Math.round(it.h * 2) / 2;
-    hist.set(size, (hist.get(size) ?? 0) + it.str.length);
-  }
-  return [...hist].sort((a, b) => b[1] - a[1])[0]?.[0] ?? 10;
-}
-
-function joinItems(items: RawItem[]): string {
-  const sorted = splitTrailingAccentItems(filterSubSpaceItems([...items].sort((a, b) => a.x - b.x)));
-  let text = '', end = -Infinity, prevInk: RawItem | null = null;
-  for (const it of sorted) {
-    if (text && /\S/.test(it.str) && it.x - end > spaceThreshold(prevInk, it) && !(/\s$/.test(text) || /^\s/.test(it.str)))
-      text += ' ';
-    text += it.str;
-    end = Math.max(end, it.x + it.w);
-    if (/\S/.test(it.str)) prevInk = it;
-  }
-  return norm(text);
-}
-/** Preserve source order within visual baselines; whitespace items contribute actual spaces. */
-function toLines(items: RawItem[], maxGap = Infinity, gutter: number | null = null): Line[] {
-  const rows: Array<{
-    y: number;
-    items: RawItem[];
-  }> = [];
-  const decoration = (it: RawItem) => /^[ˆ̂˙̸¯]$/.test(it.str.trim());
-  const extensionOperator = (it: RawItem) => MATH_EXTENSION_FONT.test(it.font) && /^[∫∑∏]$/.test(it.str.trim());
-  // Establish main baselines before assigning smaller superscripts/subscripts.
-  // CMEX operators use a top-origin font transform, not a text baseline.
-  // Establish their surrounding text first, but still assign them before limits.
-  const priority = (it: RawItem) => decoration(it) || !it.str.trim() && MATH_EXTENSION_FONT.test(it.font) ? 0 : extensionOperator(it) ? it.h * .84 : it.h;
-  const ordered = [...items].sort((a, b) => priority(a) - priority(b)).reverse();
-  for (const it of ordered) {
-    const candidates = rows.filter(row => {
-      const size = Math.max(...row.items.map(x => x.h));
-      const offset = it.y - row.y;
-      if (extensionOperator(it)) return Math.abs(row.y - (it.y + it.h * .8)) < it.h * .65 &&
-        row.items.some(host => !extensionOperator(host) && host.h >= it.h * .85 &&
-          it.x <= host.x + host.w + it.h * 1.5 && it.x + it.w >= host.x - it.h * 1.5);
-      if (Math.abs(offset) <= Math.max(1, size * .14)) return true;
-      if (it.h >= size * .88 && !decoration(it)) return Math.abs(offset) <= Math.max(2, size * .30);
-      // Descenders move much less than superscripts. A symmetric nearest-row
-      // window assigns a high exponent to the preceding tightly spaced line.
-      if (offset < -size * (it.h < size * .56 ? 1.25 : .75) || offset > size * (it.h < size * .56 ? .85 : .65)) return false;
-      if (/^[′″‴]+$/.test(it.str.trim()) && offset > size * .1) return false;
-      return row.items.some(host => (host.h >= size * .88 && Math.abs(host.y - row.y) <= size * .25 && offset >= -size * .75 && offset <= size * .65 ||
-          it.h < host.h * .8 && Math.abs(it.y - host.y) <= host.h * .65) &&
-        (offset <= size * .38 || /[\p{L}\p{N})\]}]$/u.test(host.str.trim())) &&
-        it.x <= host.x + host.w + size * .85 && it.x + it.w >= host.x - size * .5);
-    });
-    candidates.sort((a, b) => {
-      const distance = (row: typeof a) => Math.min(...row.items.map(host =>
-        Math.max(0, it.x - (host.x + host.w), host.x - (it.x + it.w)) + Math.abs(host.y - it.y) * .3));
-      return distance(a) - distance(b);
-    });
-    if (candidates[0])
-      candidates[0].items.push(it);
-    else
-      rows.push({ y: it.y, items: [it] });
-  }
-  // A subscript may arrive right-to-left: its last glyph can start a small
-  // row before the glyph beside the host is visited. Reattach the whole row
-  // once its horizontal extent makes that host unambiguous.
-  for (const row of [...rows]) {
-    const rowSize = Math.max(...row.items.map(it => it.h));
-    const candidates = rows.filter(host => host !== row).flatMap(host => {
-      const hostMax = Math.max(...host.items.map(x => x.h));
-      return host.items.filter(h => h.h > rowSize / .88 || (hostMax > rowSize / .88 && Math.abs(h.y - host.y) <= Math.max(1, h.h * .2)))
-        .map(h => ({ host, size: Math.max(h.h, hostMax), offset: row.y - h.y,
-          distance: Math.min(...row.items.map(it => Math.max(0, it.x - (h.x + h.w), h.x - (it.x + it.w)))) }));
-    })
-      .filter(x => x.offset >= -x.size * (rowSize < x.size * .56 ? .95 : .75) && x.offset <= x.size * .65 && x.distance <= x.size * .5 &&
-        (!row.items.every(it => /^[′″‴]+$/.test(it.str.trim())) || x.offset <= x.size * .1))
-      .sort((a, b) => a.distance - b.distance || Math.abs(a.offset) - Math.abs(b.offset));
-    if (candidates[0]) {
-      candidates[0].host.items.push(...row.items);
-      rows.splice(rows.indexOf(row), 1);
-    }
-  }
-  const lines: Line[] = [];
-  for (const row of rows) {
-    const sorted = row.items.sort((a, b) => a.x - b.x);
-    // Sharing a baseline never joins independent columns. Only an actual ink item
-    // or ordinary word spacing bridging the gutter is evidence of a full-width row.
-    const rowInk = sorted.filter(it => it.str.trim());
-    const rowSize = rowInk.length ? Math.max(...rowInk.map(x => x.h)) : 10;
-    const bridgesGutter = gutter !== null && (
-      rowInk.some(it => it.x < gutter - 2 && it.x + it.w > gutter + 2) ||
-      rowInk.some((it, idx) => idx > 0 && rowInk[idx - 1].x < gutter - 2 && it.x + it.w > gutter + 2 &&
-        rowInk[idx - 1].x + rowInk[idx - 1].w <= gutter + 4 && it.x >= gutter - 4 &&
-        it.x - (rowInk[idx - 1].x + rowInk[idx - 1].w) <= Math.max(5, rowSize * .75))
-    );
-    const splitColumns = gutter !== null && !bridgesGutter;
-    let group: RawItem[] = [];
-    let end = -Infinity;
-    const flush = () => {
-      if (!group.some(x => x.str.trim()))
-        return;
-      const box = unionRects(group.map(bounds));
-      const ink = group.filter(x => x.str.trim());
-      lines.push({
-        ...box,
-        items: group,
-        text: joinItems(group),
-        y: row.y,
-        size: Math.max(...ink.map(x => x.h)),
-        bold: ink.filter(x => x.bold).reduce((s, x) => s + x.str.length, 0) > ink.reduce((s, x) => s + x.str.length, 0) * .65
-      });
-    };
-    for (const it of sorted) {
-      const crossesColumn = gutter !== null && splitColumns && group.length > 0 &&
-        group[0].x + group[0].w / 2 < gutter && it.x + it.w / 2 >= gutter;
-      if (group.length && (it.x - end > maxGap || crossesColumn)) {
-        flush();
-        group = [];
-      }
-      group.push(it);
-      end = it.x + it.w;
-    }
-    flush();
-  }
-  return lines.sort((a, b) => a.y - b.y || a.x0 - b.x0);
-}
-/** Require a persistent inter-column gap wider than ordinary word spacing. */
-export function detectGutter(items: RawItem[], pageWidth: number): number | null {
-  if (items.filter(x => x.str.trim()).length < 12)
-    return null;
-  const body = bodySize(items);
-  // Gutter evidence comes from horizontal bands, not semantic text baselines.
-  // Adjacent columns may use different fonts/line spacing (body vs references);
-  // their ink still bounds a persistent whitespace corridor.
-  const rows: Array<{ y: number; items: RawItem[] }> = [];
-  for (const item of [...items].sort((a, b) => b.h - a.h)) {
-    const row = rows.filter(row => Math.abs(row.y - item.y) <= Math.max(2, item.h * .55, ...row.items.map(x => x.h * .65)))
-      .sort((a, b) => Math.abs(a.y - item.y) - Math.abs(b.y - item.y))[0];
-    if (row) row.items.push(item);
-    else rows.push({ y: item.y, items: [item] });
-  }
-  for (const row of rows) row.items.sort((a, b) => a.x - b.x);
-  let best: {
-    x: number;
-    score: number;
-  } | null = null;
-  for (let x = pageWidth * .30; x <= pageWidth * .70; x += 1) {
-    let support = 0, cross = 0;
-    for (const row of rows) {
-      const ink = row.items.filter(it => it.str.trim());
-      const left = ink.filter(it => it.x + it.w <= x), right = ink.filter(it => it.x >= x);
-      if (ink.some(it => it.x < x && it.x + it.w > x)) {
-        cross++;
-        continue;
-      }
-      if (!left.length || !right.length)
-        continue;
-      const l = Math.max(...left.map(it => it.x + it.w)), r = Math.min(...right.map(it => it.x));
-      const gaps = ink.slice(1).map((it, i) => it.x - (ink[i].x + ink[i].w)).filter(g => g > 1).sort((a, b) => a - b);
-      const ordinaryGap = gaps.length >= 4 ? gaps[Math.floor(gaps.length / 2)] : 0;
-      if (r - l >= Math.max(8, body * .8) && r - l > ordinaryGap * 1.6 && x - l >= 2 && r - x >= 2)
-        support++;
-    }
-    if (support < 4 || support < rows.length * .16)
-      continue;
-    const score = support - cross * .3 - Math.abs(x - pageWidth / 2) * .04;
-    if (score > 0 && (!best || score > best.score))
-      best = { x, score };
-  }
-  return best?.x ?? null;
-}
-
 function columnsFor(items: RawItem[], width: number, gutter: number | null): Column[] {
   if (gutter === null)
     return [{ x0: Math.min(...items.map(x => x.x)), x1: Math.max(...items.map(x => x.x + x.w)) }];
@@ -328,6 +140,7 @@ function dominantLeading(lines: Line[], body: number): number {
 
 function paragraphs(lines: Line[], body: number, page: number, referenceState = { active: false }, leadingHint?: number, docLexicon?: DocumentLexicon): Paragraph[] {
   const out: Paragraph[] = [];
+  const indexRows = indexEntries(lines, body);
   let prev: Line | null = null;
   let inReferences = referenceState.active;
   const right = Math.max(...lines.map(l => l.x1));
@@ -366,8 +179,9 @@ function paragraphs(lines: Line[], body: number, page: number, referenceState = 
       const nextNumber = following?.text.match(/^\[(\d+)\]/)?.[1];
       if (last?.kind === 'ref' || following && Number(nextNumber) === Number(marker[1]) + 1 && isBibliographicEntryStart(following.text)) kind = 'ref';
     }
+    if (!inReferences && indexRows.has(line)) kind = 'li';
     const startsItem = kind === 'li' || kind === 'ref' && /^\[\d+\]/.test(line.text);
-    const continuesItem = last && prev && kind === 'p' &&
+    const continuesItem = last && prev && !indexRows.has(prev) && kind === 'p' &&
       (last.kind === 'li' || last.kind === 'ref') &&
       (line.x0 >= last.x0 + (last.kind === 'ref' ? -.5 : body * .3) ||
         last.kind === 'li' && /^[•‣▪◦■]/.test(last.text) && line.x0 >= last.x0 - body * 1.2 && !/[.!?;:]$/.test(prev.text)) &&
@@ -702,9 +516,43 @@ function identifyTables(
     if (bitmapTable) {
       const box = absorbOutlinedTableFootnotes(bitmapTable, lines, drawings, visibleRegions, body, pageNumber, limitY);
       tables.push({ ...bitmapTable, ...box, kind: 'table' });
+      continue;
     }
+    const preceding = tableAboveCaption(captionBox, hRules, lines, body, tables);
+    if (preceding) tables.push(preceding);
   }
   return tables;
+}
+
+/** A plot's vector bounds often end at the x axis. Long rotated labels can put
+ * the caption beyond the normal search radius. Require a spread of labels rooted
+ * at that axis, a real caption below, and a clear corridor before growing a crop. */
+function includeAxisLabels(regions: PageRegion[], items: RawItem[], lines: Line[], body: number): PageRegion[] {
+  const rotated = items.filter(it => it.rotated && it.h <= body * 1.05 && it.str.trim()).map(bounds);
+  if (rotated.length < 3) return regions;
+  return regions.map(region => {
+    const width = region.x1 - region.x0;
+    const anchors = rotated.filter(box => Math.abs(box.y0 - region.y1) < body &&
+      box.x0 >= region.x0 - body && box.x0 <= region.x1 + body);
+    if (anchors.length < 3) return region;
+    const span = unionRects(anchors);
+    if (span.x1 - span.x0 < width * .4) return region;
+    const caption = lines.find((line, i) => {
+      const gap = line.y0 - region.y1;
+      if (gap <= body * 2 || gap > body * 12 || line.size > body * 1.05 ||
+          xOverlap(line, region) < Math.min(width, line.x1 - line.x0) * .6) return false;
+      const label = parseCaption(line.text);
+      return label?.kind === 'figure' && !isProseCaptionReference(label) && !isWrappedProseMention(prevInColumn(lines, i), line);
+    });
+    if (!caption || lines.some(line => line.y0 > region.y1 && line.y1 < caption.y0 &&
+      xOverlap(line, region) > 0 && !line.items.some(it => it.rotated) &&
+      (parseCaption(line.text) || line.size >= body * .85 && line.text.length > 18))) return region;
+    const labels = rotated.filter(box => box.y0 >= region.y1 - body && box.y1 < caption.y0 - 2 &&
+      box.x0 >= region.x0 - body * 2 && box.x1 <= region.x1 + body * 3);
+    const box = unionRects([region, ...labels]);
+    if (box.y1 - region.y1 < body * 1.5 || caption.y0 - box.y1 > body * 3.5) return region;
+    return { ...region, ...box };
+  });
 }
 
 function fitFigures(regions: PageRegion[], items: RawItem[], lines: Line[], body: number, width: number, height: number, tables: PageRegion[], cols: Column[] = []): PageRegion[] {
@@ -718,7 +566,7 @@ function fitFigures(regions: PageRegion[], items: RawItem[], lines: Line[], body
 
   // PDFFigures 2.0 corridor consolidation: merge stacked/adjacent subfigure regions in the same column
   // when they share a single figure caption below and have no intervening prose or caption between them.
-  const mergedRegions = [...unclaimed];
+  const mergedRegions = includeAxisLabels(unclaimed, items, lines, body);
   const consumed = new Set<PageRegion>();
   for (let i = 0; i < lines.length; i++) {
     const l = lines[i];
@@ -807,8 +655,7 @@ function fitFigures(regions: PageRegion[], items: RawItem[], lines: Line[], body
 
 interface CompositeFigure { box: Rect; caption: Line[]; label: string; }
 /** Join separate image/vector fragments only when a single full-width caption owns them. */
-function identifyCompositeFigures(items: RawItem[], regions: PageRegion[], body: number, width: number, height: number, gutter: number | null): CompositeFigure[] {
-  const lines = toLines(items, Math.max(12, body * 1.2), gutter);
+function identifyCompositeFigures(lines: Line[], regions: PageRegion[], body: number, width: number, height: number, gutter: number | null): CompositeFigure[] {
   const results: CompositeFigure[] = [];
   let previousCaptionBottom = 0;
   for (let i = 0; i < lines.length; i++) {
@@ -845,17 +692,32 @@ function identifyCompositeFigures(items: RawItem[], regions: PageRegion[], body:
   return results;
 }
 
-export async function analyzePage(page: PDFPageProxy, pageNumber: number, paperId: string, options: AnalyzeOptions): Promise<Block[]> {
+export function analyzePage(page: PDFPageProxy, pageNumber: number, paperId: string, options: AnalyzeOptions): Promise<Block[]> {
+  return layoutPage(page, pageNumber, paperId, options);
+}
+
+type LayoutOptions = AnalyzeOptions & { overlays?: ReadonlySet<string> };
+
+async function layoutPage(page: PDFPageProxy, pageNumber: number, paperId: string, options: LayoutOptions,
+  text?: PageText): Promise<Block[]> {
+  options.signal?.throwIfAborted();
   const viewport = page.getViewport({ scale: 1 }), W = viewport.width, H = viewport.height;
-  const geom = await extractPageRegions(page), content = await page.getTextContent();
+  const geom = await extractPageRegions(page);
+  options.signal?.throwIfAborted();
+  const content = text ?? await page.getTextContent();
+  options.signal?.throwIfAborted();
   let raw: RawItem[] = [];
   // OCR is for pages whose native text is broken. Glyphs we deliberately mark unmapped
   // (U+FFFD for raw CIDs, unknown symbol slots) get a source crop and must not tip the page into OCR.
   let sourceReplacements = 0;
-  for (const item of content.items as any[]) {
-    if (typeof item.str !== 'string' || !item.str)
+  for (const item of content.items) {
+    if (!('str' in item) || !item.str)
       continue;
     const tx = multiplyMatrices(viewport.transform, item.transform), size = Math.hypot(tx[2], tx[3]) || item.height || 10;
+    if (options.overlays?.size) {
+      const key = diagonalOverlayKey(item.str, tx, W, H);
+      if (key && options.overlays.has(key)) continue;
+    }
     const style = content.styles[item.fontName];
     const font = geom.fontNames.get(item.fontName) ?? style?.fontFamily ?? '';
     const extension = MATH_EXTENSION_FONT.test(font) && !!item.str.trim() && !/^[ˆ̂˙¯]+$/.test(item.str.trim());
@@ -878,18 +740,21 @@ export async function analyzePage(page: PDFPageProxy, pageNumber: number, paperI
       h: size,
       top: box.y0,
       bottom: box.y1,
+      rotated: Math.abs(tx[1]) > Math.abs(tx[0]) * .5,
       bold: /bold|black|semibold|demi|medi/i.test(font),
       italic: /italic|oblique|(?:^|[+\-])(?:CMMI|CMTI|CMSL)\d*/i.test(font),
       font
     });
   }
+  raw = collapseOverprints(raw);
   raw = composeEquationNumbers(splitInterleavedMathRuns(composeDottedEquals(raw), font => MATH_FONT.test(font)));
   const nativeText = raw.map(x => x.str).join('');
   const bad = (nativeText.match(/[\u0000-\u0008]/g) ?? []).length + sourceReplacements;
   const needsOCR = nativeText.trim().length < 8 || (nativeText.length > 0 && bad / nativeText.length > .03);
   let usedOCR = false;
   if (needsOCR && options.ocrPage) {
-    raw = await options.ocrPage(page);
+    raw = await options.ocrPage(page, options.signal);
+    options.signal?.throwIfAborted();
     usedOCR = true;
   }
   if (!raw.some(x => x.str.trim()))
@@ -950,10 +815,9 @@ export async function analyzePage(page: PDFPageProxy, pageNumber: number, paperI
   items = items.filter(it => !consumed.has(it));
   const algorithms = identifyAlgorithms(items, geom.drawings, body, toLines);
   const codeFigures = options.keepFigures ? identifyCodeFigures(items, geom.drawings, body, toLines) : [];
-  // Code listings still provide strong evidence for a column boundary even
-  // though their glyphs are removed from ordinary text immediately afterward.
-  // Algorithm glyphs and line numbers never participate in ordinary columns or paragraphs.
-  items = items.filter(it => ![...algorithms, ...codeFigures].some(region => centerInside(it, region)));
+  // Remove code and algorithm glyphs before looking for ordinary prose columns.
+  const codeMasks = [...algorithms, ...codeFigures];
+  if (codeMasks.length) items = items.filter(it => !codeMasks.some(region => centerInside(it, region)));
   const ruleBands = tableRuleBands(geom.drawings, items, body, pageNumber, H);
   const inTableBand = (it: RawItem) => ruleBands.some(b =>
     it.x + it.w / 2 >= b.x0 - 6 && it.x + it.w / 2 <= b.x1 + 6 &&
@@ -974,26 +838,35 @@ export async function analyzePage(page: PDFPageProxy, pageNumber: number, paperI
       geom.regions.some(r => r.x0 >= candidate - 6);
     return leftEvidence && rightEvidence ? candidate : null;
   };
-  const prePool = items.filter(it => !inTableBand(it) && !algorithms.some(region => centerInside(it, region)));
-  const preGutter = applyGutterPrior(detectGutter(prePool, W), prePool);
-  const composites = options.keepFigures ? identifyCompositeFigures(items, geom.regions, body, W, H, preGutter) : [];
-  const compositeCaptionItems = new Set(composites.flatMap(figure => figure.caption.flatMap(line => line.items)));
-  const gutterPool = items.filter(it => !inTableBand(it) && !algorithms.some(region => centerInside(it, region)) &&
-    !compositeCaptionItems.has(it) && !composites.some(figure => centerInside(it, figure.box)));
-  const rawPageGutter = detectGutter(gutterPool, W);
+  // Most pages contain no composite plate. Only regroup lines and rescan the
+  // gutter if removing a composite actually changed the available text.
+  const maxGap = Math.max(12, body * 1.2);
+  const gutterPool = () => ruleBands.length ? items.filter(it => !inTableBand(it)) : items;
+  let pool = gutterPool();
+  let rawPageGutter = detectGutter(pool, W);
+  let gutter = applyGutterPrior(rawPageGutter, pool);
+  let allLines = toLines(items, maxGap, gutter);
+  const composites = options.keepFigures && geom.regions.length >= 2
+    ? identifyCompositeFigures(allLines, geom.regions, body, W, H, gutter) : [];
+  if (composites.length) {
+    const captionItems = new Set(composites.flatMap(figure => figure.caption.flatMap(line => line.items)));
+    items = items.filter(it => !captionItems.has(it) && !composites.some(figure => centerInside(it, figure.box)));
+    pool = gutterPool();
+    rawPageGutter = detectGutter(pool, W);
+    gutter = applyGutterPrior(rawPageGutter, pool);
+    allLines = toLines(items, maxGap, gutter);
+  }
   options.onPageGutter?.(rawPageGutter !== null && W > 0 ? rawPageGutter / W : null);
-  const gutter = applyGutterPrior(rawPageGutter, gutterPool);
-  items = items.filter(it => !compositeCaptionItems.has(it) && !composites.some(figure => centerInside(it, figure.box)));
   const portraits = usedOCR ? [] : identifyAuthorPortraits(items, geom.drawings, W, H, body,
     pageNumber, options.documentPageCount, toLines);
-  const coveredBy = (region: Rect, masks: Rect[]) => masks.some(mask => {
+  const masks = [...codeMasks, ...portraits, ...composites.map(x => x.box)];
+  const coveredByMask = (region: Rect) => masks.some(mask => {
     const area = xOverlap(region, mask) * Math.max(0, Math.min(region.y1, mask.y1) - Math.max(region.y0, mask.y0));
     return area > 0 && area >= (region.x1 - region.x0) * (region.y1 - region.y0) * .8;
   });
-  const visibleRegions = geom.regions.filter(region => !coveredBy(region, [...algorithms, ...codeFigures, ...portraits, ...composites.map(x => x.box)]));
-  const visibleDrawings = geom.drawings.filter(drawing => !coveredBy(drawing, [...algorithms, ...codeFigures, ...portraits, ...composites.map(x => x.box)]));
+  const visibleRegions = geom.regions.filter(region => !coveredByMask(region));
+  const visibleDrawings = geom.drawings.filter(drawing => !coveredByMask(drawing));
   const cols = columnsFor(items, W, gutter);
-  const allLines = toLines(items, Math.max(12, body * 1.2), gutter);
   const tables = usedOCR ? [] : identifyTables(allLines, visibleDrawings, visibleRegions, cols, gutter, body, pageNumber, H);
   const plates = usedOCR || !options.keepFigures ? [] :
     matchFigurePlates(visibleDrawings, visibleRegions, allLines, W, H, line => lineKind(line, body, pageNumber) === 'p');
@@ -1005,7 +878,10 @@ export async function analyzePage(page: PDFPageProxy, pageNumber: number, paperI
   });
   const figures = usedOCR ? [] : fitFigures(normalRegions, items, allLines, body, W, H, tables, cols);
   const regions = [...tables, ...figures];
-  const tableNotes = options.keepFigures ? extractTableNotes(tables, items, body, toLines) : [];
+  const captionOwners = [...regions, ...codeFigures];
+  // A grid already proved its entire gap to the caption was empty. Clipping a
+  // wider caption to the table width can otherwise turn its superscript into a note.
+  const tableNotes = options.keepFigures ? extractTableNotes(tables.filter(t => !t.grid), items, body, toLines) : [];
   const tableNoteItems = new Set(tableNotes.flatMap(note => note.items));
   const spanningProse = gutter === null ? [] : allLines.filter(l => l.x0 < gutter - 2 && l.x1 > gutter + 2 &&
     l.items.some(it => /[A-Za-z]{3,}/.test(it.str)));
@@ -1014,7 +890,7 @@ export async function analyzePage(page: PDFPageProxy, pageNumber: number, paperI
   for (let i = 0; i < allLines.length; i++) {
     const line = allLines[i], label = parseCaption(line.text);
     if (!label || isProseCaptionReference(label) || isWrappedProseMention(prevInColumn(allLines, i), line)) continue;
-    const nearVisual = [...figures, ...tables, ...codeFigures].some(r =>
+    const nearVisual = captionOwners.some(r =>
       xOverlap(line, r) > Math.min(line.x1 - line.x0, r.x1 - r.x0) * .35 &&
       (Math.abs(line.y0 - r.y1) < body * 5 || Math.abs(r.y0 - line.y1) < body * 5));
     if (!label.text || label.hasDelimiter || nearVisual) {
@@ -1085,7 +961,7 @@ export async function analyzePage(page: PDFPageProxy, pageNumber: number, paperI
   for (const region of regions) {
     if (!options.keepFigures) continue;
     const hasTightNote = region.kind === 'table' && tableNotes.some(note => note.table === region && note.y0 <= region.y1 + 2);
-    const block = add(region.kind, '', region, {
+    const block = add(region.kind, region.grid?.text ?? '', region, {
       crop: [Math.max(0, region.x0 - 2), Math.max(0, region.y0 - 2), Math.min(W, region.x1 + 2), Math.min(H, region.y1 + (hasTightNote ? .5 : 2))],
     });
     if (region.kind === 'table') tableBlocks.set(region, block);
@@ -1118,16 +994,21 @@ export async function analyzePage(page: PDFPageProxy, pageNumber: number, paperI
   const excluded = options.keepFigures ? [...regions, ...plates.map(plate => plate.image)] : [];
   let remaining = items.filter(it => !equationItems.has(it) && !tableNoteItems.has(it) && !plateItems.has(it) && !excluded.some(r => centerInside(it, r)));
   // Recover full-width title/author rows before dividing into columns.
-  const fullRows = toLines(remaining, Math.max(12, body * 1.2), gutter);
-  const spans = gutter === null ? [] : fullRows.filter(l => l.x0 < gutter - 2 && l.x1 > gutter + 2);
+  const spans: Line[] = [];
   if (gutter !== null) {
+    const fullRows = remaining.length === items.length ? allLines : toLines(remaining, maxGap, gutter);
+    const byline = pageNumber === 1 ? splitByline(fullRows, body, H, gutter) : [];
+    for (const line of fullRows) if (line.x0 < gutter - 2 && line.x1 > gutter + 2 || byline.includes(line)) spans.push(line);
     for (let i = 0; i < fullRows.length; i++) {
       const line = fullRows[i];
       const label = parseCaption(line.text);
       if (!label || isProseCaptionReference(label) || isWrappedProseMention(prevInColumn(fullRows, i), line)) continue;
       const parts = [line];
       let prev = line;
-      for (const next of fullRows.filter(l => l.y > line.y).sort((a, b) => a.y - b.y)) {
+      // toLines already sorts by baseline then x.
+      for (let j = i + 1; j < fullRows.length; j++) {
+        const next = fullRows[j];
+        if (next.y <= line.y) continue;
         if (!canContinueCaption(line, prev, next, body, pageNumber, Math.max(line.x1, prev.x1)))
           break;
         parts.push(next);
@@ -1142,7 +1023,7 @@ export async function analyzePage(page: PDFPageProxy, pageNumber: number, paperI
     }
   }
   const spanItems = new Set(spans.flatMap(l => l.items));
-  remaining = remaining.filter(it => !spanItems.has(it));
+  if (spanItems.size) remaining = remaining.filter(it => !spanItems.has(it));
   const rawStreams = gutter === null ? [{ column: 0, items: remaining }] : [
     { column: 0, items: remaining.filter(it => it.x + it.w / 2 < gutter) },
     { column: 1, items: remaining.filter(it => it.x + it.w / 2 >= gutter) },
@@ -1176,7 +1057,7 @@ export async function analyzePage(page: PDFPageProxy, pageNumber: number, paperI
       const line = lines[i];
       const label = parseCaption(line.text);
       const wrappedMention = isWrappedProseMention(lines[i - 1], line);
-      const relatedVisual = label && !wrappedMention && [...figures, ...tables, ...codeFigures].some(region =>
+      const relatedVisual = label && !wrappedMention && captionOwners.some(region =>
         (label.kind === 'table' ? tables.includes(region as PageRegion) : !tables.includes(region as PageRegion)) &&
         xOverlap(line, region) > Math.min(line.x1 - line.x0, region.x1 - region.x0) * .35 &&
         (line.y0 >= region.y1 - 3 && line.y0 - region.y1 < body * 5 ||
@@ -1199,25 +1080,32 @@ export async function analyzePage(page: PDFPageProxy, pageNumber: number, paperI
         i++;
       }
       const box = unionRects(parts);
-      add('caption', parts.map(p => p.text).join(' '), box, { sourceFontSize: line.size, textRuns: linesTextRuns(parts) });
+      const captionBlock = add('caption', parts.map(p => p.text).join(' '), box,
+        { sourceFontSize: line.size, textRuns: linesTextRuns(parts) });
+      if (label.kind === 'table') {
+        const table = tables.find(t => t.grid && Math.abs(t.grid.caption.y0 - line.y0) < body * .3 &&
+          xOverlap(t.grid.caption, line) > 0);
+        const parent = table && tableBlocks.get(table);
+        if (parent) captionBlock.parentBlockId = parent.id;
+      }
       placed[placed.length - 1].column = stream.column;
     }
     flush();
   }
   // Bind vector figures before sorting, just like bitmap plates. Otherwise a
   // caption near the top of the right column can interrupt left-column prose.
-  const captionsByFigure = new Map<Placed, Placed>();
+  const captionsByVisual = new Map<Placed, Placed>();
   for (const entry of placed) {
     if (entry.block.kind !== 'caption') continue;
     if (entry.block.parentBlockId) {
       const parent = placed.find(candidate => candidate.block.id === entry.block.parentBlockId);
-      if (parent) captionsByFigure.set(parent, entry);
+      if (parent) captionsByVisual.set(parent, entry);
       continue;
     }
     const label = parseCaption(entry.block.text);
     if (label?.kind !== 'figure') continue;
     const figure = placed.filter(candidate => candidate.block.kind === 'figure' &&
-      !captionsByFigure.has(candidate) && (candidate.column === entry.column || candidate.column === -1) &&
+      !captionsByVisual.has(candidate) && (candidate.column === entry.column || candidate.column === -1) &&
       candidate.box.y1 <= entry.box.y0 + 3 && entry.box.y0 - candidate.box.y1 < 55 &&
       xOverlap(candidate.box, entry.box) >= Math.min(candidate.box.x1 - candidate.box.x0,
         entry.box.x1 - entry.box.x0) * .6)
@@ -1226,11 +1114,11 @@ export async function analyzePage(page: PDFPageProxy, pageNumber: number, paperI
     figure.block.figureLabel = label.label;
     entry.block.figureLabel = label.label;
     entry.block.parentBlockId = figure.block.id;
-    captionsByFigure.set(figure, entry);
+    captionsByVisual.set(figure, entry);
   }
-  const linkedCaptions = new Set(captionsByFigure.values());
+  const linkedCaptions = new Set(captionsByVisual.values());
   const reading = placed.filter(entry => !linkedCaptions.has(entry)).map(entry => {
-    const caption = captionsByFigure.get(entry);
+    const caption = captionsByVisual.get(entry);
     const entries = caption ? [entry, caption] : [entry];
     return { entries, box: unionRects(entries.map(part => part.box)),
       column: entry.column, footnote: entry.footnote };
@@ -1283,22 +1171,61 @@ export async function analyzePage(page: PDFPageProxy, pageNumber: number, paperI
   return orderFloatingContent(ordered.map(entry => entry.block)).map((block, ord) => ({ ...block, ord }));
 }
 
+// Keep cleanup and cancellation semantics identical across lexicon, layout and retry passes.
+async function withPage<T>(pdf: PDFDocumentProxy, p: number, signal: AbortSignal | undefined,
+  run: (page: PDFPageProxy) => Promise<T>): Promise<T> {
+  signal?.throwIfAborted();
+  let page: PDFPageProxy | undefined;
+  try {
+    page = await pdf.getPage(p);
+    signal?.throwIfAborted();
+    const result = await run(page);
+    signal?.throwIfAborted();
+    return result;
+  } catch (error) {
+    signal?.throwIfAborted();
+    throw new Error(`第 ${p} 页解析失败：${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  } finally {
+    page?.cleanup();
+  }
+}
+
 export async function analyzeDocument(pdf: PDFDocumentProxy, paperId: string, options: AnalyzeOptions): Promise<Block[]> {
+  const { signal } = options;
+  signal?.throwIfAborted();
+  const buffer = new PageTextBuffer();
+  const release = () => buffer.clear();
+  signal?.addEventListener('abort', release, { once: true });
+  try {
+    return await layoutDocument(pdf, paperId, options, buffer);
+  } finally {
+    signal?.removeEventListener('abort', release);
+    release();
+  }
+}
+
+async function layoutDocument(pdf: PDFDocumentProxy, paperId: string, options: AnalyzeOptions,
+  buffer: PageTextBuffer): Promise<Block[]> {
+  const { signal } = options;
   const lexAcc = createDocumentLexiconAccumulator();
+  const overlayCounts = new Map<string, number>();
   for (let p = 1; p <= pdf.numPages; p++) {
-    const page = await pdf.getPage(p);
-    try {
+    await withPage(pdf, p, signal, async page => {
       const vp = page.getViewport({ scale: 1 });
       const content = await page.getTextContent();
-      const styles = (content.styles ?? {}) as Record<string, { ascent?: number; descent?: number }>;
+      signal?.throwIfAborted();
+      buffer.remember(p, content);
+      const candidates = new Set<string>();
       const rawItems: RawItem[] = [];
-      for (const rawEntry of content.items as ReadonlyArray<{ str?: unknown; fontName?: unknown; width?: unknown; transform?: unknown }>) {
-        if (typeof rawEntry?.str !== 'string' || !Array.isArray(rawEntry.transform)) continue;
-        const transform = rawEntry.transform as number[];
+      for (const rawEntry of content.items) {
+        if (!('str' in rawEntry) || !Array.isArray(rawEntry.transform)) continue;
+        const { transform } = rawEntry;
         const tx = multiplyMatrices(vp.transform, transform);
+        const key = diagonalOverlayKey(rawEntry.str, tx, vp.width, vp.height);
+        if (key) candidates.add(key);
         const size = Math.hypot(tx[2], tx[3]);
         if (!(size > 0)) continue;
-        const style = typeof rawEntry.fontName === 'string' ? styles[rawEntry.fontName] : undefined;
+        const style = content.styles[rawEntry.fontName];
         const ascent = style?.ascent && style.ascent > 0 ? style.ascent : .82;
         const descent = style?.descent && style.descent < 0 ? -style.descent : .22;
         const width = typeof rawEntry.width === 'number' ? rawEntry.width : 0;
@@ -1306,34 +1233,32 @@ export async function analyzeDocument(pdf: PDFDocumentProxy, paperId: string, op
           transform[4] + width, transform[5] + size * ascent);
         rawItems.push({ str: rawEntry.str, x: box.x0, y: tx[5], w: box.x1 - box.x0, h: size, top: box.y0, bottom: box.y1, bold: false, font: '' });
       }
+      for (const key of candidates) overlayCounts.set(key, (overlayCounts.get(key) ?? 0) + 1);
       lexAcc.addLines(toLines(rawItems, Math.max(12, bodySize(rawItems) * 1.2)));
-    } catch (error) {
-      throw new Error(`第 ${p} 页解析失败：${error instanceof Error ? error.message : String(error)}`, { cause: error });
-    } finally {
-      page.cleanup();
-    }
+    });
   }
-  const documentLexicon = lexAcc.finish();
+  const overlays = new Set<string>();
+  for (const [key, count] of overlayCounts) {
+    if (count >= 3 && count >= pdf.numPages * .60) overlays.add(key);
+  }
+  const context = { ...options, documentPageCount: pdf.numPages, documentLexicon: lexAcc.finish(), overlays };
 
   const pageBlocks: Block[][] = new Array(pdf.numPages);
   const pageGutters: (number | null)[] = new Array(pdf.numPages).fill(null);
   const pageHeights = new Map<number, number>();
+  const pageTransforms = new Map<number, number[]>();
   for (let p = 1; p <= pdf.numPages; p++) {
-    const page = await pdf.getPage(p);
-    pageHeights.set(p, page.getViewport({ scale: 1 }).height);
-    try {
-      pageBlocks[p - 1] = await analyzePage(page, p, paperId, {
-        ...options,
-        documentPageCount: pdf.numPages,
-        documentLexicon,
+    pageBlocks[p - 1] = await withPage(pdf, p, signal, page => {
+      const viewport = page.getViewport({ scale: 1 });
+      pageHeights.set(p, viewport.height);
+      pageTransforms.set(p, viewport.transform);
+      return layoutPage(page, p, paperId, {
+        ...context,
         onPageGutter: ratio => { pageGutters[p - 1] = ratio; },
-      });
-    } catch (error) {
-      throw new Error(`第 ${p} 页解析失败：${error instanceof Error ? error.message : String(error)}`, { cause: error });
-    } finally {
-      page.cleanup();
-    }
+      }, buffer.take(p));
+    });
     options.onProgress?.(p, pdf.numPages);
+    signal?.throwIfAborted();
     const turn = Promise.withResolvers<void>();
     setTimeout(turn.resolve, 0);
     await turn.promise;
@@ -1350,27 +1275,20 @@ export async function analyzeDocument(pdf: PDFDocumentProxy, paperId: string, op
       const documentGutterRatio = inliers.reduce((s, v) => s + v, 0) / inliers.length;
       for (let p = 1; p <= pdf.numPages; p++) {
         if (pageGutters[p - 1] !== null) continue;
-        const page = await pdf.getPage(p);
-        try {
-          pageBlocks[p - 1] = await analyzePage(page, p, paperId, {
-            ...options,
-            documentPageCount: pdf.numPages,
-            documentLexicon,
-            documentGutterRatio,
-          });
-        } catch (error) {
-          throw new Error(`第 ${p} 页解析失败：${error instanceof Error ? error.message : String(error)}`, { cause: error });
-        } finally {
-          page.cleanup();
-        }
+        pageBlocks[p - 1] = await withPage(pdf, p, signal, page => layoutPage(page, p, paperId, {
+          ...context, documentGutterRatio,
+        }));
       }
     }
   }
 
+  signal?.throwIfAborted();
   const blocks = pageBlocks.flat();
   identifyRepeatedPublicationHeaders(blocks, pageHeights);
   const result = blocks.map((block, ord) => ({ ...block, ord }));
   classifyReadingRoles(result, pdf.numPages);
-  classifyReferences(result);
+  const appendix = await outlinedAppendix(pdf, result, pageTransforms, signal);
+  signal?.throwIfAborted();
+  classifyReferences(result, appendix);
   return result;
 }

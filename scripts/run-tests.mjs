@@ -1,45 +1,40 @@
 import { spawnSync } from 'node:child_process';
-import fs from 'node:fs';
-import path from 'node:path';
+import { readdirSync } from 'node:fs';
 
-/**
- * Run all self-contained unit & integration regression suites.
- * Argument-driven or user-library corpus benchmarks (`corpus-acceptance`, `conference-acceptance`,
- * `formula-ocr`, `reflow-sample`) have dedicated commands (`npm run test:corpus`, `npm run inspect:reflow`).
- */
-const MANUAL_OR_CORPUS_SUITES = new Set([
+// Only these tests require separately supplied documents or model weights.
+const manual = new Set([
   'conference-acceptance.mjs',
   'corpus-acceptance.mjs',
   'formula-ocr.mjs',
   'reflow-sample.mjs',
 ]);
-
-const testFiles = fs
-  .readdirSync(path.resolve('tests'))
-  .filter(f => f.endsWith('.mjs') && !MANUAL_OR_CORPUS_SUITES.has(f))
+const suites = readdirSync('tests')
+  .filter(file => file.endsWith('.mjs') && !manual.has(file))
   .sort()
-  .map(f => path.join('tests', f));
+  .map(file => 'tests/' + file);
+suites.push('scripts/test-pdf-metadata.mjs');
 
-const commands = [
-  ...testFiles.map(file => ({ label: file, args: [file] })),
-  { label: 'scripts/test-pdf-metadata.mjs', args: ['scripts/test-pdf-metadata.mjs'] },
-];
-
+const mac = process.platform === 'darwin';
+if (!mac) console.log('SKIP Apple Vision recognition (macOS only); testing the unavailable path and fixture-backed OCR reflow.');
 let failed = 0;
 const startedAll = Date.now();
-for (const { label, args } of commands) {
+for (const file of suites) {
   const t0 = Date.now();
-  const res = spawnSync(process.execPath, args, { encoding: 'utf8', timeout: 120_000 });
+  // Swift's first compile can take up to 180 s, followed by two Vision calls.
+  const timeout = mac && file.startsWith('tests/ocr-') ? 330_000 : 120_000;
+  const result = spawnSync(process.execPath, [file], { encoding: 'utf8', timeout });
   const ms = Date.now() - t0;
-  if (res.status === 0) {
-    console.log(`PASS ${label} (${ms}ms)`);
+  if (result.status === 0) {
+    const note = !mac && file.startsWith('tests/ocr-') ? ' (no Vision)' : '';
+    console.log(`PASS ${file}${note} (${ms}ms)`);
   } else {
     failed++;
-    console.error(`FAIL ${label} (exit=${res.status}, ${ms}ms)`);
-    if (res.stdout) console.error(res.stdout.trim());
-    if (res.stderr) console.error(res.stderr.trim());
+    const reason = result.error?.message || result.signal || `exit=${result.status}`;
+    console.error(`FAIL ${file} (${reason}, ${ms}ms)`);
+    if (result.stdout) console.error(result.stdout.trim());
+    if (result.stderr) console.error(result.stderr.trim());
   }
 }
 
-console.log(`\n${commands.length - failed}/${commands.length} suites passed in ${((Date.now() - startedAll) / 1000).toFixed(1)}s`);
-if (failed > 0) process.exit(1);
+console.log(`\n${suites.length - failed}/${suites.length} suites passed in ${((Date.now() - startedAll) / 1000).toFixed(1)}s`);
+if (failed > 0) process.exitCode = 1;

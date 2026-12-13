@@ -30,6 +30,26 @@ try {
   assert.deepEqual(progress.at(-1), [4, 4]);
   assert.equal(translatableBlocks(blocks).length, 4);
   await prepareChineseReflow(blocks, result, async () => { throw new Error('Complete cache should avoid requests'); }, options);
+  const readyStates = Object.fromEntries(Object.keys(result).map(id => [id, { status: 'succeeded', attempts: 1 }]));
+  await prepareChineseReflow(blocks, result, async () => assert.fail('warm translation reached the model'), {
+    ...options, scope: 'reading', states: readyStates, onBlockState: () => assert.fail('warm state republished'),
+  });
+  // This callback reads DOM geometry in the production Reader. It must be
+  // sampled once per scheduling pass, never per candidate or sort comparison.
+  const longPaper = Array.from({ length: 300 }, (_, i) => ({
+    ...block(String(i), 'p', 'Paragraph ' + i), page: 1 + Math.floor(i / 3), ord: i,
+  }));
+  let pageReads = 0;
+  const sentPages = [];
+  const windowed = await prepareChineseReflow(longPaper, {}, async (texts, target, batch) => {
+    sentPages.push(batch.blocks[0].page);
+    return translate(texts, target);
+  }, { ...options, scope: 'reading', getCurrentPage: () => { pageReads++; return 50; },
+    getVisibleBlockIds: () => ['147', '148', '149'] });
+  assert.deepEqual(sentPages, [50, 51, 49]);
+  assert.equal(Object.keys(windowed).length, 9);
+  assert.equal(pageReads, sentPages.length + 1, 'one viewport read initially and after each completed batch');
+
   let reused = [];
   await prepareChineseReflow([block('body', 'p', 'Changed paragraph')], result, async texts => {
     reused = texts; return { results: ['新段落'], provider: 'test', model: 'test', cached: false };

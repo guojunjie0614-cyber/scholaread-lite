@@ -32,15 +32,6 @@ export const paths = {
   },
 };
 
-/** 把导入的 PDF 复制进书库目录，返回安全文件名 */
-export function storePdf(sourcePath: string, paperId: string): string {
-  const ext = path.extname(sourcePath).toLowerCase() || '.pdf';
-  const fileName = `${paperId}${ext}`;
-  const dest = path.join(paths.library(), fileName);
-  fs.copyFileSync(sourcePath, dest);
-  return fileName;
-}
-
 export function resolvePaperFile(fileName: string): string | null {
   const base = path.resolve(paths.library());
   const full = path.resolve(base, fileName);

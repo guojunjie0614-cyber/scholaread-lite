@@ -72,7 +72,7 @@ export function classifyReadingRoles(blocks: Block[], totalPages: number): void 
       block.readingRole = 'title'; opening = true; continue;
     }
     if (!opening || block.readingRole === 'publication') continue;
-    if (block.kind !== 'p' || /^(?:abstract|introduction|摘要|引言)\b/i.test(block.text)) break;
+    if (block.kind !== 'p' || /^(?:abstract\b|introduction\b|摘要|引言)/i.test(block.text)) break;
     if (!openingAuthors && (block.text.match(/[A-Z][\p{L}.'’\-]+\s+[A-Z][\p{L}.'’\-]+/gu) ?? []).length >= 2 &&
       /[,，]/.test(block.text) && !/[.!?。！？]$/.test(block.text)) {
       block.readingRole = 'authors';
@@ -84,7 +84,7 @@ export function classifyReadingRoles(blocks: Block[], totalPages: number): void 
   // Column ordering can place one author-name fragment after the abstract/body.
   // Recover the physical opening band, rather than trusting that reading-order adjacency.
   const title = blocks.find(block => block.page === 1 && block.readingRole === 'title' && block.bbox);
-  const abstract = blocks.find(block => block.page === 1 && block.bbox && /^(?:abstract|摘要)\b/i.test(block.text));
+  const abstract = blocks.find(block => block.page === 1 && block.bbox && /^(?:abstract\b|摘要)/i.test(block.text));
   if (title?.bbox && abstract?.bbox) for (const block of blocks) {
     if (block.page === 1 && block.kind === 'p' && !block.readingRole && block.bbox &&
       block.bbox[1] >= title.bbox[3] && block.bbox[3] < abstract.bbox[1] && namesOnly(block.text)) block.readingRole = 'authors';
