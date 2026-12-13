@@ -16,6 +16,8 @@ import { registerTranslationIpc } from './translation-ipc.js';
 import { refreshTranslationQueue } from './translate.js';
 import { registerLibraryImportIpc } from './library-import-ipc.js';
 import { registerChatIpc } from './chat/ipc.js';
+import { saveAnswerNote } from './chat/answer-notes.js';
+import { markdownForNote } from './note-export.js';
 import { stopChatAgents } from './chat/service.js';
 import type {
   Block,
@@ -35,7 +37,7 @@ const assertPaper = (id: unknown): string => {
 };
 
 export function registerIpc() {
-  registerChatIpc();
+  registerChatIpc(saveAnswerNote);
   registerLibraryImportIpc();
   ipcMain.handle('formula:recognize', (_e, dataUrl: string) =>
     recognizeFormula(dataUrl, { projectDir: app.getAppPath() }),
@@ -195,14 +197,7 @@ export function registerIpc() {
       '',
     ].filter(Boolean);
 
-    for (const n of list) {
-      if (n.quote) lines.push(`> ${n.quote.replace(/\n/g, '\n> ')}`, '');
-      if (n.body.trim()) lines.push(n.body.trim(), '');
-      const where = [n.page != null ? `p.${n.page}` : null, n.kind === 'highlight' ? '高亮' : '笔记']
-        .filter(Boolean)
-        .join(' · ');
-      lines.push(`<sub>${where} · ${n.createdAt.slice(0, 10)}</sub>`, '', '---', '');
-    }
+    for (const note of list) lines.push(...markdownForNote(note));
 
     fs.writeFileSync(filePath, lines.join('\n'), 'utf8');
     return filePath;

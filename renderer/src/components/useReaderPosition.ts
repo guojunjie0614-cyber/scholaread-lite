@@ -17,13 +17,14 @@ interface Destination {
  * notes and chat) go through the same revision guard as the initial DB read.
  */
 export function useReaderPosition({
-  paperId, scrollRef, pages, pageCount, preparing, onToast,
+  paperId, scrollRef, pages, pageCount, preparing, previewing, onToast,
 }: {
   paperId: string;
   scrollRef: RefObject<HTMLElement | null>;
   pages: ReadonlyArray<readonly [number, unknown]>;
   pageCount: number;
   preparing: boolean;
+  previewing: boolean;
   onToast: (message: string) => void;
 }) {
   const [currentPage, setCurrentPage] = useState(1);
@@ -33,6 +34,9 @@ export function useReaderPosition({
   const activeMode = useRef<ReadingMode>('reflow');
   const revision = useRef(0);
   const ready = useRef(false);
+  const temporary = useRef(false);
+  // A pointer press alone is not a request to overwrite the saved location.
+  const previewIntent = useRef<'idle' | 'gesture' | 'moved'>('idle');
   const applied = useRef<Destination | null>(null);
   const anchor = useRef<Progress | null>(null);
   const scheduleSave = useRef<() => void>(() => {});
@@ -61,7 +65,8 @@ export function useReaderPosition({
     let lastWrite = '';
     const flush = () => {
       window.clearTimeout(timer);
-      if (!ready.current) return;
+      // Provisional block IDs and offsets must never replace a durable anchor.
+      if (!ready.current || temporary.current && activeMode.current === 'reflow') return;
       // Read synchronously while the departing paper's DOM still exists, even
       // if Back happened before the browser's next scroll event/animation frame.
       const position = readPosition(root, elements.current, activeMode.current);
@@ -77,9 +82,20 @@ export function useReaderPosition({
     scheduleSave.current = () => {
       if (!ready.current) return;
       window.clearTimeout(timer);
+      if (temporary.current && activeMode.current === 'reflow') {
+        previewIntent.current = 'moved';
+        return;
+      }
       timer = window.setTimeout(flush, 800);
     };
     const scroll = () => {
+      if (temporary.current && activeMode.current === 'reflow') {
+        // Promotion can replace the page list before the next animation frame.
+        // Track this bounded window now, without saving a provisional ID.
+        if (previewIntent.current === 'gesture' && anchor.current?.scroll !== root.scrollTop) scheduleSave.current();
+        track();
+        return;
+      }
       scheduleSave.current();
       if (!frame) frame = requestAnimationFrame(() => {
         frame = 0;
@@ -116,6 +132,20 @@ export function useReaderPosition({
     const sections = [...root.querySelectorAll<HTMLElement>('[data-page]')];
     elements.current = sections;
     activeMode.current = mode;
+    const promoted = temporary.current && !previewing;
+    temporary.current = previewing;
+    if (promoted && mode === 'reflow' && ready.current && anchor.current && sections.length) {
+      const previous = anchor.current;
+      restorePosition(root, sections, mode, previous);
+      track();
+      // Promotion may leave scrollTop unchanged, so there may be no new
+      // scroll event. Resume the debounce only for the same confirmed passage.
+      const source = previous.anchor;
+      if (previewIntent.current === 'moved' && previous.page === anchor.current?.page &&
+        source?.blockKey && source.blockKey === anchor.current.anchor?.blockKey &&
+        source.blockId === anchor.current.anchor.blockId) scheduleSave.current();
+    }
+    if (promoted) previewIntent.current = 'idle';
     // Keep the reading line fixed when a bitmap gets its true dimensions,
     // a translation arrives, or the reading column is resized.
     const resize = new ResizeObserver(() => {
@@ -125,7 +155,7 @@ export function useReaderPosition({
     resize.observe(root);
     for (const section of sections) resize.observe(section);
     return () => resize.disconnect();
-  }, [mode, pageCount, pages, scrollRef, track]);
+  }, [mode, pageCount, pages, previewing, scrollRef, track]);
 
   useLayoutEffect(() => {
     if (!destination || applied.current === destination || revision.current !== destination.revision) return;
@@ -156,10 +186,14 @@ export function useReaderPosition({
     if (!elements.current.length) return;
     preferUserAction();
     // A resize must not undo a wheel/keyboard scroll before its next frame.
-    anchor.current = null;
+    // Preview scrolls are tracked synchronously. A tap without a scroll should
+    // not drop their anchor just as the full document arrives.
+    if (!temporary.current || activeMode.current !== 'reflow') anchor.current = null;
+    else if (previewIntent.current === 'idle') previewIntent.current = 'gesture';
   };
   const navigate = (next: Omit<Destination, 'revision'>) => {
     // Do not write the previous layout's offset under the incoming mode.
+    previewIntent.current = 'idle';
     anchor.current = null;
     ready.current = false;
     setDestination({ ...next, revision: ++revision.current });
@@ -173,7 +207,7 @@ export function useReaderPosition({
   const goToPage = (page: number, blockId?: string, original = false) => {
     const next = Math.min(pageCount, Math.max(1, page));
     const missing = mode === 'reflow' && !pages.some(([number]) => number === next);
-    navigate({ mode: original || missing ? 'faithful' : mode, page: next, blockId });
+    navigate({ mode: original || missing ? 'faithful' : blockId ? 'reflow' : mode, page: next, blockId });
   };
 
   return { currentPage, mode, visiblePage, viewportListeners, userNavigation, preferUserAction, changeMode, goToPage };

@@ -10,7 +10,7 @@ function inlineText(value: string, depth = 0): string {
     if (token.startsWith('**')) return inlineText(token.slice(2, -2), depth + 1);
     if (token.startsWith('[')) {
       const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token)!;
-      return /^https?:\/\//i.test(link[2]) ? inlineText(link[1], depth + 1) : link[1];
+      return inlineText(link[1], depth + 1);
     }
     // A rendered formula's visual selection is not generally reversible to LaTeX.
     // Preserve its source rather than deleting mathematical operators or inventing text.

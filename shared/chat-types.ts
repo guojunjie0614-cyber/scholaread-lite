@@ -1,3 +1,7 @@
+import type { AnswerEvidence } from './answer-evidence.js';
+import type { Note } from './types.js';
+
+export type ChatScope = 'attached' | 'selection' | 'paper';
 export type AgentId = 'codex' | 'claude' | 'agy';
 export type ChatContextMode = 'paper' | 'general';
 
@@ -33,6 +37,10 @@ export interface ChatMessage {
   attachments: ChatAttachment[]; status: 'complete' | 'streaming' | 'interrupted' | 'failed';
   error?: string; createdAt: string;
   providerId?: AgentId; model?: string; effort?: string;
+  scope?: ChatScope;
+  /** Starts a fresh provider context; earlier messages remain locally visible. */
+  contextStart?: boolean;
+  evidence?: AnswerEvidence;
   /** Original message IDs retained when history is copied into an edit branch. */
   originIds?: string[];
 }
@@ -40,7 +48,7 @@ export interface ChatState { conversation: ChatConversation; messages: ChatMessa
 export interface ChatSendInput {
   conversationId: string; text: string; references?: PaperReference[];
   messageReferences?: MessageReference[]; attachments?: ChatAttachment[];
-  scope?: 'selection' | 'paper';
+  scope?: ChatScope;
   providerId?: AgentId; model?: string; effort?: string;
 }
 export interface ChatEvent { conversationId: string; state: ChatState; deleted?: boolean }
@@ -56,6 +64,7 @@ export interface ChatApi {
   rename(conversationId: string, title: string): Promise<ChatState>;
   fork(conversationId: string, beforeMessageId: string): Promise<ChatState>;
   send(input: ChatSendInput): Promise<void>;
+  saveNote(conversationId: string, messageId: string, displayText?: string): Promise<Note>;
   stop(conversationId: string): Promise<void>;
   onEvent(listener: (event: ChatEvent) => void): () => void;
 }

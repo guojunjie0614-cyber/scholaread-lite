@@ -85,10 +85,14 @@ export const ReflowPages = memo(function ReflowPages({
       {list.map(block => {
         const state = translation?.states[block.id];
         const description = descriptions.get(block.id);
+        // Untouched source rows have no language-specific content. Keep
+        // their memoized DOM on toggles; never hide source-fallback notices.
+        const localized = state || block.sourceTextFallback || translation?.values[block.id];
         return <ReflowBlock key={block.id} block={block} paperId={paperId}
           doc={block.crop ? doc : null} notes={notesByBlock.get(block.id) ?? EMPTY_NOTES}
           caption={description?.caption} describedBy={description?.ids}
-          language={translation?.language} translated={hasTranslation(block) ? translation!.values[block.id] : undefined}
+          language={localized ? translation?.language : undefined}
+          translated={hasTranslation(block) ? translation!.values[block.id] : undefined}
           state={state} retryDisabled={state?.status === 'failed' && translation?.activePage != null}
           onCompose={onCompose} onBlockUpdated={onBlockUpdated} onNoteCreated={onNoteCreated}
           onRetry={onRetry} onToast={onToast} />;

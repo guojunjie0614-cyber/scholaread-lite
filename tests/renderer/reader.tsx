@@ -5,11 +5,12 @@ import { getDocument } from 'pdfjs-dist';
 import { Reader, type ReaderNavigation } from '@/components/Reader';
 import { FigureBlock } from '@/components/FigureBlock';
 import { releasePdfResources } from '@/lib/pdf';
-import type { Progress, TranslationSegment } from '@shared/types';
+import type { Block, Progress, TranslationSegment } from '@shared/types';
 import '@/components/reader-ai.css';
 import '../../renderer/src/styles.css';
 import '../../renderer/src/motion.css';
 import { exerciseSession } from './session';
+import { exerciseAnswerLinks } from './answer-links';
 
 // A small PDF with a different aspect ratio from the lazy placeholder. This
 // exercises real PDF.js rasterization and the resize that follows each load.
@@ -76,11 +77,13 @@ async function exerciseReader() {
     text: `Paragraph ${ord}. ` + 'This text wraps onto enough lines to test reading offsets on long pages. '.repeat(12),
   }));
   const noop = () => {};
-  const open = (id: string, fontSize = 17, loading = false, pdfZoom = 100, provider = 'fixture') => {
+  const open = (id: string, fontSize = 17, loading = false, pdfZoom = 100, provider = 'fixture',
+    preview?: typeof blocks, content: Block[] = blocks) => {
     const props: ComponentProps<typeof Reader> = {
       paper: { id, title: id, authors: [], pageCount: 7, venue: null, year: null, doi: null, arxivId: null,
         abstract: null, addedAt: '', lastReadAt: null, readingStatus: 'reading', fileName: 'fixture.pdf', tags: [], collectionIds: [] },
-      doc: loading ? null : doc, blocks: loading ? [] : blocks, notes: [], analyzing: null,
+      doc: loading ? null : doc, blocks: loading || preview ? [] : content, notes: [],
+      analyzing: preview ? { done: 3, total: 7, preview } : null,
       settings: { theme: 'light', reflow: { keepFigures: true }, reading: { fontFamily: 'serif', fontSize, pdfZoom, lineHeight: 1.7, maxWidth: 760 },
         translate: { activeProvider: provider, concurrency: 1, providers: {} }, targetLang: 'zh-CN' },
       onToast: (text: string) => messages.push(text), onReadingChange: noop, onBack: noop, onReanalyze: noop,
@@ -92,10 +95,64 @@ async function exerciseReader() {
   const input = () => document.querySelector<HTMLInputElement>('[aria-label="跳转页码"]')!;
   const mode = (index: number) => document.querySelectorAll<HTMLButtonElement>('[aria-label="阅读模式"] button')[index];
   const language = () => document.querySelector<HTMLButtonElement>('.language-toggle')!;
+  const metric = (key: string) => performance.getEntriesByName('scholarlite.translation.' + key, 'measure') as PerformanceMeasure[];
   const anchor = (id: number) => {
     const box = document.getElementById(`blk-${id}`)!.getBoundingClientRect();
     return (scroll().getBoundingClientRect().top + 72 - box.top) / box.height;
   };
+
+  const opening = blocks.filter(block => block.page <= 3);
+  const showStart = (id: string) => open(id, 17, false, 100, 'fixture', opening);
+  showStart('untouched');
+  await settle();
+  await document.fonts.ready;
+  scroll().dispatchEvent(new Event('pointerdown', { bubbles: true }));
+  open('untouched');
+  await new Promise(resolve => setTimeout(resolve, 950));
+  check(!saved.has('untouched'), 'opening without movement created a progress write');
+  showStart('moved');
+  await settle();
+  scroll().dispatchEvent(new WheelEvent('wheel', { deltaY: 265, bubbles: true }));
+  scroll().scrollTop = 265;
+  await settle();
+  await new Promise(resolve => setTimeout(resolve, 950));
+  check(!saved.has('moved'), 'scroll debounce persisted a provisional anchor');
+  const promotion = performance.now();
+  open('moved');
+  await waitFor(() => saved.get('moved')?.scroll === 265, 'promotion lost a user scroll with unchanged pixel offset');
+  check(performance.now() - promotion >= 760 && saved.get('moved')?.anchor?.blockKey,
+    'promotion bypassed the normal debounce or persisted no validated source');
+  const preview = blocks.filter(block => block.page >= 3 && block.page <= 5);
+  const showWindow = (id: string) => open(id, 17, false, 100, 'fixture', preview);
+  saved.set('preview', { page: 3, scroll: 1234, mode: 'reflow', anchor: { pageFraction: .5 } });
+  const initialPosition = saved.get('preview');
+  showWindow('preview');
+  await settle();
+  await document.fonts.ready;
+  check(language().disabled && document.querySelector('article')?.inert, 'preview allowed edits or translation');
+  document.querySelector<HTMLButtonElement>('.blk .gutter button')!.click();
+  await settle();
+  check(!document.querySelector('[role="dialog"]'), 'preview allowed creating a note');
+  check(input().value === '3', 'preview lost the initial page');
+  scroll().scrollTop += 200;
+  await settle();
+  window.dispatchEvent(new Event('pagehide'));
+  check(saved.get('preview') === initialPosition, 'a provisional block ID replaced the durable anchor');
+  const node = document.getElementById('blk-20')!;
+  const line = anchor(20);
+  scroll().dispatchEvent(new Event('pointerdown', { bubbles: true }));
+  open('preview');
+  check(Math.abs(anchor(20) - line) < .01, 'promotion moved the reading line before first paint');
+  await settle();
+  check(node === document.getElementById('blk-20') && input().value === '3' && Math.abs(anchor(20) - line) < .01 &&
+    !language().disabled && !document.querySelector('article')?.inert, 'promoted page moved, remounted or stayed locked');
+  showWindow('jump-preview');
+  await settle();
+  reader.current!.jumpTo(6);
+  await settle();
+  open('jump-preview');
+  await settle();
+  check(mode(1).getAttribute('aria-pressed') === 'true' && input().value === '6', 'promotion undid explicit page navigation');
 
   open('A');
   await settle();
@@ -177,8 +234,11 @@ async function exerciseReader() {
   await settle();
   check(document.getElementById(`blk-${id}`)!.dataset.language === 'chinese', 'cached translation was not displayed');
   check(Math.abs(anchor(id) - fraction) < 0.03, 'translation lost the reading block');
+  await waitFor(() => metric('current-page').length === 1, 'no warm page timing');
+  check(metric('visible-body')[0]?.detail.path === 'cache', 'cache hit not measured at display');
   language().click();
   await settle();
+  check(!metric('visible-body').length && !metric('current-page').length, 'stale translation timing');
   check(Math.abs(anchor(id) - fraction) < 0.03, 'returning to source lost the reading block');
   mode(1).click();
   await waitFor(() => document.querySelector<HTMLCanvasElement>('[data-page="3"] canvas')?.width === 600, 'PDF page not rendered');
@@ -224,6 +284,12 @@ async function exerciseReader() {
   await settle();
   check(input().value === '3', 'returning to reflow changed page');
 
+  reader.current!.jumpTo(4, undefined, true);
+  await settle();
+  check(mode(1).getAttribute('aria-pressed') === 'true' && input().value === '4', 'source did not open original page');
+  reader.current!.jumpTo(2, '10');
+  await settle();
+  check(mode(0).getAttribute('aria-pressed') === 'true' && input().value === '2', 'source did not return to reflow');
   open('slow-A');
   await settle();
   open('slow-B');
@@ -251,10 +317,8 @@ async function exerciseReader() {
   open('B');
   await settle();
   check(!saved.has('failure') && messages.length === 1 && messages[0].includes('read test'), 'read failure overwrote progress');
-  // Replace the provider during a cold translation. Even a late success
-  // from the old provider cannot overwrite the new generation.
   const listeners = new Set<(segment: TranslationSegment) => void>();
-  const requests: { id: string; finish: () => void }[] = [];
+  const requests: { id: string; texts: string[]; finish: () => void }[] = [];
   const cancelled = new Set<string>();
   Object.assign(window.lite.translate, {
     cached: async (texts: string[]) => texts.map(() => null),
@@ -265,9 +329,45 @@ async function exerciseReader() {
     prioritize: async () => {},
     cancel: async (id: string) => { cancelled.add(id); },
     batch: (texts: string[], _: unknown, id: string) => new Promise(resolve => {
-      requests.push({ id, finish: () => resolve({ results: texts.map(() => '迟到的旧译文') }) });
+      requests.push({ id, texts, finish: () => resolve({ results: texts.map(() => '迟到的旧译文') }) });
     }),
   });
+  // Use the real Reader layout and deliver the heading first. A validated
+  // heading is not a readable paragraph. The reading position and the
+  // rest of the page each need their own verified completion.
+  const sample: Block[] = ['Methods', 'We measure the time to read the first result.',
+    'Additional observations are recorded in detail.', 'Tail. '.repeat(200)].map((text, ord) => ({
+    ...blocks[ord], text, kind: ord === 0 ? 'h3' : 'p',
+  }));
+  open('timed', 17, false, 100, 'fixture', undefined, sample);
+  await settle();
+  language().click();
+  await waitFor(() => requests.length > 0, 'timed translation did not start');
+  const deliver = (index: number) => {
+    const request = requests.find(item => item.texts.includes(sample[index].text))!;
+    listeners.forEach(listener => listener({ requestId: request.id, index: request.texts.indexOf(sample[index].text),
+      text: '已确认的段落译文。'.repeat(5), origin: { provider: 'fixture', model: 'local' } }));
+  };
+  deliver(0);
+  await settle();
+  check(document.getElementById('blk-0')?.dataset.language === 'chinese' && !metric('visible-body').length,
+    'a heading was reported as readable body');
+  deliver(2);
+  await waitFor(() => metric('visible-body').length === 1, 'missing first visible paragraph timing');
+  check(!metric('reading-line').length && !metric('current-page').length, 'partial page reported as done');
+  deliver(1);
+  await waitFor(() => metric('reading-line').length === 1, 'reading position not measured separately');
+  check(metric('visible-body').length === 1 && metric('reading-line')[0].detail.path === 'request',
+    'duplicate or inaccurate display timing');
+  check(!metric('current-page').length, 'missing tail reported as complete');
+  open('untimed');
+  await settle();
+  for (const request of requests.splice(0)) request.finish();
+  await settle();
+  check(!metric('visible-body').length && !metric('reading-line').length && !metric('current-page').length,
+    'a late completion leaked timing into the next paper');
+
+  // A late response from a replaced provider cannot overwrite a newer generation.
   open('switch-model');
   await settle();
   language().click();
@@ -319,6 +419,7 @@ async function exerciseReader() {
   releasePdfResources(doc);
   await doc.destroy();
   await exerciseSession();
+  await exerciseAnswerLinks();
 }
 
 Object.assign(window, { exerciseReader });

@@ -16,7 +16,7 @@ function trusted(sender: WebContents): boolean {
   } catch { return false; }
 }
 
-export function registerChatIpc() {
+export function registerChatIpc(saveNote: typeof import('./answer-notes.js').saveAnswerNote) {
   const subscribers = new Set<WebContents>();
   const service = chatService(event => {
     for (const sender of subscribers) {
@@ -43,6 +43,8 @@ export function registerChatIpc() {
   handle('chat:rename', (id: string, title: string) => service.rename(id, title));
   handle('chat:fork', (id: string, beforeMessageId: string) => service.fork(id, beforeMessageId));
   handle('chat:send', (input: ChatSendInput) => service.send(input));
+  handle('chat:saveNote', async (conversationId: string, messageId: string, displayText?: string) =>
+    saveNote(await service.get(conversationId), messageId, displayText));
   handle('chat:stop', (id: string) => service.stop(id));
   handle('chat:copyText', (text: unknown) => {
     if (typeof text !== 'string' || text.length > 1000000) throw new Error('复制内容无效或过长');

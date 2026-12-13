@@ -86,6 +86,7 @@ export async function prepareChineseReflow(
     scope?: TranslationScope;
     getCurrentPage?: () => number;
     getVisibleBlockIds?: () => string[];
+    isReadableBody?: (id: string) => boolean;
     subscribeViewport?: (listener: () => void) => () => void;
     onProgress: (done: number, total: number) => void;
     onBatch: (result: TranslatedBlocks, changedIds?: string[]) => void;
@@ -239,17 +240,19 @@ export async function prepareChineseReflow(
       // Snapshot the viewport once per pump. The callback reads DOM geometry;
       // it is expensive and must stay consistent while sorting this batch.
       const page = options.getCurrentPage?.() ?? selected[0]?.page ?? 1;
-      const inWindow = (block: Block) => options.scope !== 'reading' || Math.abs(block.page - page) <= 1;
-      const visible = new Set(options.getVisibleBlockIds?.() ?? selected.filter(block => block.page === page).map(block => block.id));
+      const local = options.scope === 'reading'
+        ? [page, page + 1, page - 1].flatMap(number => byPage.get(number) ?? []).filter(isTranslatableContent)
+        : selected;
+      const visible = new Set(options.getVisibleBlockIds?.() ?? local.filter(block => block.page === page).map(block => block.id));
       const viewportOrder = new Map([...visible].map((id, index) => [id, index]));
       const readingBody = (block: Block) => ['p', 'h2', 'h3'].includes(block.kind);
-      const readingEnd = Math.max(-1, ...selected.filter(block => block.page === page && (visible.has(block.id) || result[block.id])).map(block => block.ord));
+      const readingEnd = Math.max(-1, ...local.filter(block => block.page === page && (visible.has(block.id) || result[block.id])).map(block => block.ord));
       const rank = (block: Block) => visible.has(block.id) && readingBody(block) ? 0
         : block.page === page && readingBody(block) && block.ord <= readingEnd ? 1
         : block.page === page && readingBody(block) ? 2
         : visible.has(block.id) ? 3 : block.page === page ? 4 : 5;
-      for (const block of selected) {
-        if (!result[block.id] && !failed.has(block.id) && inWindow(block) && !wireLengths.has(block.id)) {
+      for (const block of local) {
+        if (!result[block.id] && !failed.has(block.id) && !wireLengths.has(block.id)) {
           try { wireLengths.set(block.id, protectTranslationMath(translationSource(block), 0).text.length); }
           catch (error) {
             fail(block, { message: error instanceof Error ? error.message : String(error), retryable: false });
@@ -257,11 +260,11 @@ export async function prepareChineseReflow(
             continue;
           }
         }
-        if (!result[block.id] && !failed.has(block.id) && inWindow(block) && (!states[block.id] || states[block.id].status === 'cancelled')) {
+        if (!result[block.id] && !failed.has(block.id) && (!states[block.id] || states[block.id].status === 'cancelled')) {
           updateState(block, { status: 'queued', attempts: states[block.id]?.attempts ?? 0 });
         }
       }
-      const candidates = () => selected.filter(block => !result[block.id] && !failed.has(block.id) && !inFlight.has(block.id) && inWindow(block) && (states[block.id]?.retryAt ?? 0) <= Date.now())
+      const candidates = () => local.filter(block => !result[block.id] && !failed.has(block.id) && !inFlight.has(block.id) && (states[block.id]?.retryAt ?? 0) <= Date.now())
         .sort((a, b) => rank(a) - rank(b)
           || (visible.has(a.id) && visible.has(b.id) ? viewportOrder.get(a.id)! - viewportOrder.get(b.id)! : 0)
           || Math.abs(a.page - page) - Math.abs(b.page - page)
@@ -291,9 +294,17 @@ export async function prepareChineseReflow(
           if (batch.length && (batch.length >= maxSegments || chars + length > maxChars)) break;
           batch.push(block); chars += length;
         }
+        // Pack before reordering: a clipped line or heading must not delay
+        // the first legible paragraph in a streamed response. Keep the exact
+        // same segments, request count, size limits and priority per batch.
+        const readable = options.isReadableBody;
+        if (priority === 'visible' && batch.length > 1 && readable) {
+          const body = batch.findIndex(block => block.kind === 'p' && readable(block.id));
+          if (body > 0) batch.unshift(...batch.splice(body, 1));
+        }
         void run(batch, priority);
       }
-      const retryTimes = selected.filter(block => !result[block.id] && inWindow(block) && states[block.id]?.status === 'retryable')
+      const retryTimes = local.filter(block => !result[block.id] && states[block.id]?.status === 'retryable')
         .map(block => states[block.id].retryAt!).filter(time => time > Date.now());
       if (retryTimes.length) retryTimer = setTimeout(pump, Math.max(1, Math.min(...retryTimes) - Date.now()));
       else if (!active.size) finish();

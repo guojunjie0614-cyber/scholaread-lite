@@ -144,6 +144,10 @@ if (!(db.prepare('PRAGMA table_info(progress)').all() as Array<{ name: string }>
   db.exec('ALTER TABLE progress ADD COLUMN anchor TEXT');
 }
 
+if (!(db.prepare('PRAGMA table_info(notes)').all() as Array<{ name: string }>).some(c => c.name === 'answer_evidence')) {
+  db.exec('ALTER TABLE notes ADD COLUMN answer_evidence TEXT');
+}
+
 let transactionSerial = 0;
 export function transaction<T>(operation: () => T): T {
   const name = `slite_transaction_${++transactionSerial}`;
@@ -591,6 +595,7 @@ export const blocks = {
 
 type NoteRow = {
   id: string;
+  answer_evidence: string | null;
   paper_id: string;
   block_id: string | null;
   page: number | null;
@@ -610,6 +615,7 @@ const toNote = (row: NoteRow): Note => ({
   blockId: row.block_id,
   page: row.page,
   quote: row.quote,
+  ...(row.answer_evidence ? { evidence: parseJson<Note['evidence']>(row.answer_evidence, undefined) } : {}),
   body: row.body,
   color: row.color as Note['color'],
   kind: row.kind as Note['kind'],
@@ -627,12 +633,12 @@ export const notes = {
     return rows.map(toNote);
   },
 
-  create(input: Partial<Note> & { paperId: string }): Note {
+  create(input: Partial<Note> & { paperId: string }, evidence?: Note['evidence']): Note {
     const id = input.id ?? randomUUID();
     const now = new Date().toISOString();
     db.prepare(
-      `INSERT INTO notes (id, paper_id, block_id, page, quote, body, color, kind, start_offset, end_offset, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO notes (id, paper_id, block_id, page, quote, body, color, kind, start_offset, end_offset, created_at, updated_at, answer_evidence)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       input.paperId,
@@ -646,6 +652,7 @@ export const notes = {
       input.endOffset ?? null,
       now,
       now,
+      evidence ? JSON.stringify(evidence) : null,
     );
     return toNote(db.prepare(`SELECT * FROM notes WHERE id = ?`).get(id) as unknown as NoteRow);
   },

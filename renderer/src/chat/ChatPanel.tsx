@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent } from 'react';
-import type { Paper } from '@shared/types';
+import type { Note } from '@shared/types';
+import { AnswerSources, type SourceNavigation } from '@/components/AnswerSources';
 import type { AgentConfig, AgentId, AgentInfo, ChatAttachment, ChatConversation, ChatMessage, ChatRequest,
-  ChatState, ChatCatalog, ChatModel, MessageReference, PaperReference } from '@shared/chat-types';
+  ChatState, ChatScope, ChatCatalog, ChatModel, MessageReference, PaperReference } from '@shared/chat-types';
 import { api } from '@/lib/api';
 import { Modal } from '@/components/Modal';
 import { ChatHistory } from './ChatHistory';
@@ -15,7 +16,17 @@ const uid = () => crypto.randomUUID();
 const messageOf = (error: unknown) => (error instanceof Error ? error.message : String(error)).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
 const effortLabels: Record<string, string> = { none: 'None', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'XHigh', max: 'Max', ultra: 'Ultra' };
 const effortLabel = (value: string) => value ? effortLabels[value] ?? value : 'Default';
-interface Draft { text: string; references: PaperReference[]; messageReferences: MessageReference[]; attachments: ChatAttachment[] }
+interface Draft { scope?: ChatScope; text: string; references: PaperReference[]; messageReferences: MessageReference[]; attachments: ChatAttachment[] }
+const scopeLabels = { attached: '仅附加材料', selection: '选段与相邻原文', paper: '论文全文' };
+const scopeDescriptions = {
+  attached: '仅问题、手动引用和附图，不自动读取正文',
+  selection: '所选原文块及同页前后各一块；图片仅配图注',
+  paper: '可核对的全文文字，图像仍需单独附上',
+};
+function scopeFor(draft: Draft, state?: ChatState | null): ChatScope {
+  if (state?.conversation.contextMode === 'general') return 'attached';
+  return draft.scope ?? (draft.references.length ? 'selection' : state?.messages.findLast(item => item.role === 'user')?.scope ?? 'attached');
+}
 const emptyDraft = (): Draft => ({ text: '', references: [], messageReferences: [], attachments: [] });
 const drafts = new Map<string, Draft>();
 const conversationDrafts = new Map<string, Draft>();
@@ -27,12 +38,12 @@ const selectionKey = (paperId: string) => `scholarlite-chat-conversation:${paper
 const readSelection = (paperId: string) => { try { return localStorage.getItem(selectionKey(paperId)); } catch { return null; } };
 const saveSelection = (paperId: string, id: string) => { try { localStorage.setItem(selectionKey(paperId), id); } catch { /* Chat storage is still persisted by the main process. */ } };
 
-export interface ChatPanelProps {
-  paper: Paper; request: ChatRequest | null; onRequestHandled(id: string): void;
-  onJump(reference: PaperReference): void; onSaveNote(text: string): Promise<void>; onError(message: string): void;
+export interface ChatPanelProps extends SourceNavigation {
+  request: ChatRequest | null; onRequestHandled(id: string): void;
+  onJump(reference: PaperReference): void; onSaveNote(note: Note): void; onError(message: string): void;
 }
 
-export function ChatPanel({ paper, request, onRequestHandled, onJump, onSaveNote, onError }: ChatPanelProps) {
+export function ChatPanel({ paper, blocks, onSource, request, onRequestHandled, onJump, onSaveNote, onError }: ChatPanelProps) {
   const chat = api.chat;
   const [providers, setProviders] = useState<AgentInfo[]>([]);
   const [providerId, setProviderId] = useState<AgentId>('codex');
@@ -75,6 +86,8 @@ export function ChatPanel({ paper, request, onRequestHandled, onJump, onSaveNote
   const modelLabel = selectedProvider?.unavailableReason ? '选择模型' : model ? selectedModel?.label || model : '本机默认';
   const reasoningLevels = selectedModel?.reasoningLevels ?? [];
   const running = state?.running ?? false;
+  const outgoingScope = scopeFor(draft, state);
+  const lastScope = state?.messages.findLast(item => item.role === 'user')?.scope;
 
   const report = useCallback((reason: unknown) => { setError(messageOf(reason)); }, []);
   const refreshList = useCallback(async () => {
@@ -218,7 +231,7 @@ export function ChatPanel({ paper, request, onRequestHandled, onJump, onSaveNote
     finally { if (paperRef.current === id) setBusy(false); }
   };
 
-  const submit = useCallback(async (value: Draft, target?: ChatState | null) => {
+  const submit = useCallback(async (value: Draft, target?: ChatState | null, keepDraft = false) => {
     const active = target === undefined ? state : target;
     if (busy || active?.running) { setError('当前回答尚未结束，可以先停止，或新建一个对话。'); return; }
     if (!value.text.trim() && !value.attachments.length && !value.references.length && !value.messageReferences.length) return;
@@ -238,10 +251,12 @@ export function ChatPanel({ paper, request, onRequestHandled, onJump, onSaveNote
       setState(next); saveSelection(id, next.conversation.id);
       // Keep the draft until the main process has accepted the request.
       await chat.send({ conversationId: next.conversation.id, text: value.text.trim() || (value.attachments.length ? '请解读这张图片。' : '请解释引用的内容。'),
-        references: value.references, messageReferences: value.messageReferences, attachments: value.attachments, scope: 'paper',
+        references: value.references, messageReferences: value.messageReferences, attachments: value.attachments, scope: scopeFor(value, next),
         providerId, model, effort });
       if (paperRef.current !== id) return;
-      setEditing(null); setDraft(emptyDraft()); drafts.delete(id); conversationDrafts.delete(next.conversation.id);
+      if (!keepDraft) {
+        setEditing(null); setDraft(emptyDraft()); drafts.delete(id); conversationDrafts.delete(next.conversation.id);
+      }
       const latest = await chat.get(next.conversation.id);
       if (paperRef.current === id && currentRef.current === next.conversation.id) setState(latest);
       await refreshList();
@@ -252,17 +267,26 @@ export function ChatPanel({ paper, request, onRequestHandled, onJump, onSaveNote
   useEffect(() => {
     if (!ready || !request || request.paperId !== paper.id || processedRequests.current.has(request.id)) return;
     processedRequests.current.add(request.id);
+    onRequestHandled(request.id);
+    const pending = draftRef.current;
+    // Quick explanations must not attach a different question's unsent images,
+    // text, or quotations. Keep that draft for the user's next manual send.
+    if (request.autoSend) {
+      if (running || busy || editing) { report('请先结束当前回答或编辑，再发送解读。草稿已保留。'); return; }
+      const single: Draft = { ...emptyDraft(), text: request.text ?? '',
+        references: request.reference ? [request.reference] : [], attachments: request.attachment ? [request.attachment] : [] };
+      void submit(single, state, true);
+      return;
+    }
     const value: Draft = {
-      ...draftRef.current,
-      text: request.text ?? draftRef.current.text,
-      references: request.reference ? [...draftRef.current.references.filter(item => item.id !== request.reference!.id), request.reference] : draftRef.current.references,
-      attachments: request.attachment ? [...draftRef.current.attachments, request.attachment] : draftRef.current.attachments,
+      ...pending, scope: undefined,
+      text: pending.text || request.text || '',
+      references: request.reference ? [...pending.references.filter(item => item.id !== request.reference!.id), request.reference] : pending.references,
+      attachments: request.attachment ? [...pending.attachments, request.attachment] : pending.attachments,
     };
     setDraft(value);
-    onRequestHandled(request.id);
-    if (request.autoSend && !running && !busy) void submit(value);
-    else inputRef.current?.focus();
-  }, [request, ready, paper.id, onRequestHandled, submit, running, busy]);
+    inputRef.current?.focus();
+  }, [request, ready, paper.id, onRequestHandled, submit, running, busy, editing, state, report]);
 
   const addFiles = async (files: File[]) => {
     const id = paper.id; setError('');
@@ -347,7 +371,7 @@ export function ChatPanel({ paper, request, onRequestHandled, onJump, onSaveNote
   const editMessage = (message: ChatMessage) => {
     if (!state) return;
     setEditing({ conversationId: state.conversation.id, messageId: message.id, previousDraft: editing?.previousDraft ?? draftRef.current });
-    setDraft({ text: message.text, references: message.references, messageReferences: message.messageReferences, attachments: message.attachments });
+    setDraft({ scope: message.scope, text: message.text, references: message.references, messageReferences: message.messageReferences, attachments: message.attachments });
     inputRef.current?.focus();
   };
   const cancelEdit = () => {
@@ -364,7 +388,7 @@ export function ChatPanel({ paper, request, onRequestHandled, onJump, onSaveNote
       const fork = await chat.fork(state.conversation.id, user.id);
       if (paperRef.current !== id) return;
       currentRef.current = fork.conversation.id; setState(fork); saveSelection(id, fork.conversation.id);
-      const value = { text: user.text, references: user.references, messageReferences: user.messageReferences, attachments: user.attachments };
+      const value = { scope: user.scope, text: user.text, references: user.references, messageReferences: user.messageReferences, attachments: user.attachments };
       setDraft(value); await submit(value, fork);
     } catch (reason) { if (paperRef.current === id) report(reason); }
   };
@@ -430,17 +454,22 @@ export function ChatPanel({ paper, request, onRequestHandled, onJump, onSaveNote
       {!ready ? <div className="chat-empty"><p>正在读取对话…</p></div> : !state?.messages.length ? <div className="chat-empty">
         <IconBook width={24} height={24} aria-hidden="true" />
         <h3>{state?.conversation.contextMode === 'general' ? '聊聊你的想法' : '读懂这篇论文'}</h3><p>{state?.conversation.contextMode === 'general' ? '提问、添加图片，或引用一段对话。' : '选中正文或添加图表，聊聊你想深入的地方。'}</p>
-        {state?.conversation.contextMode !== 'general' && <button onClick={() => { setDraft(value => ({ ...value, text: '请概括这篇论文要解决的问题、主要方法和关键结果。' })); inputRef.current?.focus(); }}>梳理论文思路<ArrowUpRight /></button>}
+        {state?.conversation.contextMode !== 'general' && <button onClick={() => { setDraft(value => ({ ...value, scope: 'paper', text: '请概括这篇论文要解决的问题、主要方法和关键结果。' })); inputRef.current?.focus(); }}>梳理论文思路<ArrowUpRight /></button>}
       </div> : state.messages.map(message => <article className={`chat-message ${message.role}`} data-chat-message={message.id} id={`chat-msg-${message.id}`} key={message.id}>
         <div className="chat-message-content">
         {message.role !== 'user' && <div className="chat-message-label">{catalog.models.find(item => item.providerId === message.providerId && item.model === message.model)?.label || message.model || 'AI'}
           {message.status === 'interrupted' && <span className="chat-state-icon" title="已停止" aria-label="已停止"><StopIcon /></span>}
         </div>}
+        {message.role === 'user' && message.scope && <small className="chat-scope-label">
+          {scopeLabels[message.scope]}{message.contextStart && state.messages[0] !== message ? ' · 独立上下文' : ''}
+        </small>}
         {message.references.map(reference => <PaperCard key={reference.id} value={reference} onJump={onJump} />)}
         {message.messageReferences.map(reference => <button key={reference.id} className="chat-reference message-reference" onClick={() => document.getElementById(`chat-msg-${reference.messageId}`)?.scrollIntoView({ block: 'center', behavior: 'smooth' })}>
           <small>引用对话</small><span>{reference.quote}</span></button>)}
         {!!message.attachments.length && <div className="chat-images">{message.attachments.map(image => <button key={image.id} onClick={() => setImagePreview(image)} title="放大查看图片"><img src={image.dataUrl} alt={image.name} /></button>)}</div>}
         {message.role === 'user' ? <p className="chat-user-text" data-chat-selectable={message.id}>{message.text}</p> : <div className="chat-answer-body"><VisualAnswer text={message.text} messageId={message.id} streaming={message.status === 'streaming'} onFollowUp={text => { setDraft(value => ({ ...value, text: [value.text, text].filter(Boolean).join('\n\n') })); inputRef.current?.focus(); }} /></div>}
+        {message.role === 'assistant' && message.status === 'complete' && message.evidence &&
+          <AnswerSources evidence={message.evidence} paper={paper} blocks={blocks} onSource={onSource} />}
         {message.status === 'streaming' && !message.text && <span className="chat-waiting" role="status" aria-label="正在生成回答"><i /><i /><i /></span>}
         {message.error && !(message.status === 'interrupted' && message.error === '回答已停止') &&
           <p className="chat-message-error" role="alert">{message.error}</p>}
@@ -450,7 +479,11 @@ export function ChatPanel({ paper, request, onRequestHandled, onJump, onSaveNote
           {message.role === 'user' ? <button title="编辑" aria-label="编辑" onClick={() => editMessage(message)} disabled={busy || running}><EditIcon /></button> : <>
             <button title="重新生成" aria-label="重新生成" onClick={() => void retryMessage(message)} disabled={busy || running || !!editing}><IconRefresh /></button>
             <DesktopMenu menuClassName="chat-menu" ariaLabel="回答选项" placement="above" width={160} items={[
-              { id: 'save-note', label: '存为笔记', disabled: !message.text, onSelect: () => { void onSaveNote(messageText(message)).then(() => setFeedback('已保存到笔记')).catch(reason => { report(reason); onError(messageOf(reason)); }); } },
+              { id: 'save-note', label: '存为笔记', disabled: !message.text || message.status !== 'complete', onSelect: () => {
+                void chat.saveNote(message.conversationId, message.id, messageText(message)).then(note => {
+                  onSaveNote(note); setFeedback('已保存到笔记');
+                }).catch(reason => { report(reason); onError(messageOf(reason)); });
+              } },
             ]}><IconMore /></DesktopMenu>
           </>}
 
@@ -466,11 +499,11 @@ export function ChatPanel({ paper, request, onRequestHandled, onJump, onSaveNote
       <div className="chat-composer">
         {editing && <div className="chat-editing"><EditIcon /><span>编辑消息</span><button title="取消编辑" aria-label="取消编辑" onClick={cancelEdit}><IconClose /></button></div>}
         {(draft.references.length > 0 || draft.messageReferences.length > 0) && <div className="chat-draft-references">
-          {draft.references.map(reference => <div className="chat-removable" key={reference.id}><PaperCard value={reference} onJump={onJump} /><button aria-label="移除论文引用" onClick={() => setDraft(value => ({ ...value, references: value.references.filter(item => item.id !== reference.id) }))}><IconClose width={12} height={12} /></button></div>)}
+          {draft.references.map(reference => <div className="chat-removable" key={reference.id}><PaperCard value={reference} onJump={onJump} /><button aria-label="移除论文引用" onClick={() => setDraft(value => ({ ...value, scope: value.references.length === 1 ? 'attached' : undefined, references: value.references.filter(item => item.id !== reference.id) }))}><IconClose width={12} height={12} /></button></div>)}
           {draft.messageReferences.map(reference => <div className="chat-removable" key={reference.id}><div className="chat-reference"><small>引用对话</small><span>{reference.quote}</span></div><button aria-label="移除对话引用" onClick={() => setDraft(value => ({ ...value, messageReferences: value.messageReferences.filter(item => item.id !== reference.id) }))}><IconClose width={12} height={12} /></button></div>)}
         </div>}
         {!!draft.attachments.length && <div className="chat-draft-images">{draft.attachments.map(image => <div key={image.id}><img src={image.dataUrl} alt={image.name} /><button aria-label={`移除${image.name}`} onClick={() => setDraft(value => ({ ...value, attachments: value.attachments.filter(item => item.id !== image.id) }))}><IconClose width={11} height={11} /></button></div>)}</div>}
-        <textarea ref={inputRef} aria-label="向 AI 提问" value={draft.text} placeholder={state?.conversation.contextMode === 'general' ? '发送消息…' : '问问这篇论文…'} rows={1} onPaste={paste}
+        <textarea ref={inputRef} aria-label="向 AI 提问" value={draft.text} placeholder={state?.conversation.contextMode === 'general' ? '发送消息…' : outgoingScope === 'attached' ? '选中正文，或在下方选择论文全文…' : '问问这篇论文…'} rows={1} onPaste={paste}
           onChange={event => setDraft(value => ({ ...value, text: event.target.value }))} onKeyDown={event => {
             if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); if (!running && !busy) void submit(draftRef.current); }
             if (event.key === 'Escape') { event.stopPropagation(); cancelEdit(); }
@@ -478,6 +511,19 @@ export function ChatPanel({ paper, request, onRequestHandled, onJump, onSaveNote
         <div className="chat-composer-tools">
           <input type="file" ref={fileRef} accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden onChange={event => { void addFiles([...event.target.files ?? []]); event.target.value = ''; }} />
           <button className="btn icon ghost" title="添加图片，也可以粘贴或拖入" aria-label="添加图片" onClick={() => fileRef.current?.click()}><IconPlus /></button>
+          {state?.conversation.contextMode === 'general'
+            ? <span className="chat-scope">仅附加材料</span>
+            : <DesktopMenu ariaLabel="材料范围" className="chat-scope" placement="above" width={300} disabled={busy || running}
+              items={(['attached', 'selection', 'paper'] as const).map(scope => ({
+                id: scope, label: scopeLabels[scope], selected: scope === outgoingScope,
+                disabled: scope === 'selection' && !draft.references.length && lastScope !== 'selection',
+                description: scopeDescriptions[scope], onSelect: () => setDraft(value => ({ ...value, scope })),
+              }))}>
+              <span>{outgoingScope === 'selection' && !draft.references.length ? '沿用选段及相邻原文'
+                : outgoingScope === 'selection' && draft.references.every(item => item.crop) ? '所选图表及图注'
+                  : scopeLabels[outgoingScope]}</span><IconChevronDown width={11} height={11} />
+            </DesktopMenu>}
+          {draft.attachments.length > 0 && <span className="chat-scope">附图 {draft.attachments.length}</span>}
           <span className="chat-tools-spacer" />
           {running ? <button className="chat-send stop" title="停止回答" aria-label="停止回答" onClick={() => void chat.stop(state!.conversation.id).catch(report)}><StopIcon /></button>
             : <button className="chat-send" title="发送 · Enter，换行 · Shift+Enter" aria-label="发送消息" disabled={!ready || busy || (!draft.text.trim() && !draft.attachments.length && !draft.references.length && !draft.messageReferences.length)} onClick={() => void submit(draftRef.current)}><ArrowUp /></button>}
@@ -530,7 +576,7 @@ function ReasoningIcon() { return <svg width="13" height="13" viewBox="0 0 24 24
 function PaperCard({ value, onJump }: { value: PaperReference; onJump(value: PaperReference): void }) {
   return <button className="chat-reference paper-reference" onClick={() => onJump(value)} title={`返回「${value.title}」原文`}>
     <small><strong className="chat-reference-title" title={value.title}>{value.title}</strong>
-      <span className="chat-reference-page">第 {value.page} 页{value.translated ? ' · 译文' : ''}</span><span aria-hidden="true">↗</span></small><span>{value.quote}</span>
+      <span className="chat-reference-page">第 {value.page} 页 · {value.crop ? '图表' : value.translated ? '选中译文' : '提问选段'}</span><span aria-hidden="true">↗</span></small><span>{value.quote}</span>
   </button>;
 }
 

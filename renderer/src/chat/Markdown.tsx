@@ -1,7 +1,6 @@
 import { Fragment, memo, useMemo, type ReactNode } from 'react';
 import katex from 'katex';
 import 'katex/dist/katex.min.css';
-import { api } from '@/lib/api';
 import { chatInlinePattern } from '@shared/chat-text';
 
 function MathText({ value, display = false }: { value: string; display?: boolean }) {
@@ -28,10 +27,9 @@ function inline(value: string, depth = 0): ReactNode[] {
     else if (token.startsWith('\\(')) node = <MathText value={token.slice(2, -2)} />;
     else if (token.startsWith('[')) {
       const link = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token)!;
-      if (/^https?:\/\//i.test(link[2])) node = <a href={link[2]} onClick={event => {
-        event.preventDefault(); void api.app.openExternal(link[2]);
-      }}>{inline(link[1], depth + 1)}</a>;
-      else node = link[1];
+      // A generated label or URL is not a trusted destination. Source links
+      // are separate local controls built from validated main-process data.
+      node = inline(link[1], depth + 1);
     }
     result.push(<Fragment key={`${hit.index}:${token}`}>{node}</Fragment>);
     offset = hit.index! + token.length;

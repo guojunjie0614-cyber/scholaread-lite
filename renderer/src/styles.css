@@ -110,6 +110,9 @@ button { transition: background-color var(--dur-fast) var(--ease-out), color var
 /* The flex column sets the viewport size. Isolate toolbar and lazy-image
    layouts without hiding offscreen text from find, selection or anchors. */
 .reader-scroll { flex: 1; min-height: 0; overflow: auto; contain: strict; scroll-behavior: auto; background: var(--surface-paper); }
+/* Keep progress inside the existing top padding in both views. Removing it
+   must not shift text or the original PDF when the final snapshot arrives. */
+.reader-scroll .analysis-progress { position: absolute; inset: 0 0 auto; z-index: 1; width: fit-content; margin: 0 auto; padding: 0 8px; line-height: 24px; pointer-events: none; }
 .article { width: 100%; max-width: min(var(--reading-width,760px), 84ch); margin: 0 auto; padding: 32px clamp(32px, 5%, 48px) 100px; font: var(--reading-size,17px)/var(--reading-lh,1.7) var(--serif); color: var(--text); overflow-wrap: break-word; font-kerning: normal; }
 .article.sans { font-family: var(--sans); }
 .page-chip { display: flex; align-items: center; gap: 12px; margin: 36px 0 24px; color: var(--text-3); font: 11px var(--sans); font-variant-numeric: tabular-nums; user-select: none; }

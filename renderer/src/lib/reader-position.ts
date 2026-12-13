@@ -23,7 +23,31 @@ export function firstBelow(elements: ArrayLike<HTMLElement>, line: number): numb
   return low;
 }
 
-function readingLine(root: HTMLElement): number {
+// A visible block box may consist only of a clipped baseline, a gutter or a
+// status message. Count a legible run of actual prose on an unobscured line.
+export function hasVisibleProse(block: HTMLElement, viewport: DOMRect): boolean {
+  if (!block.checkVisibility({ opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: true })) return false;
+  const rect = block.getBoundingClientRect();
+  if (rect.bottom <= viewport.top || rect.top >= viewport.bottom) return false;
+  const text = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+  const range = document.createRange();
+  const minWidth = Math.min(128, (block.textContent?.trim().length ?? 0) * 6);
+  let width = 0;
+  for (let node = text.nextNode(); node; node = text.nextNode()) {
+    const parent = node.parentElement;
+    if (!parent || !node.textContent?.trim() || parent.closest('.gutter, .block-translation-feedback')) continue;
+    range.selectNodeContents(node);
+    for (const line of range.getClientRects()) {
+      if (line.height < 4 || line.top < viewport.top - 0.5 || line.bottom > viewport.bottom + 0.5 ||
+        line.left < viewport.left - 0.5 || line.right > viewport.right + 0.5) continue;
+      if (parent.contains(document.elementFromPoint(line.x + line.width / 2, line.y + line.height / 2))) width += line.width;
+      if (width >= minWidth) return true;
+    }
+  }
+  return false;
+}
+
+export function readingLine(root: HTMLElement): number {
   return root.getBoundingClientRect().top + Math.min(72, root.clientHeight * 0.15);
 }
 

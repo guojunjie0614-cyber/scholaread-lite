@@ -23,7 +23,7 @@ export function ReaderAIMenu({ x, y, onClose, onExplain, onQuote }: {
         buttons[(buttons.indexOf(document.activeElement as HTMLButtonElement) + 1) % buttons.length]?.focus();
       }
     }}>
-    <button role="menuitem" onClick={onExplain}>发送给 AI 解读</button>
+    <button role="menuitem" onClick={onExplain} title="论文对话仅附选段所在原文块及同页前后段；普通对话仅附选中文字">发送选段给 AI 解读</button>
     <button role="menuitem" onClick={onQuote}>引用到对话</button>
   </div>, document.body);
 }

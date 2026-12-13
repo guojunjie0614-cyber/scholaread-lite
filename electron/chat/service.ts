@@ -7,7 +7,8 @@ import { createChatStore } from './store.js';
 import { createProviderSettings, isAgentId } from './providers.js';
 import { createModelCatalog, normalizeAgySelection } from './catalog.js';
 import { createAttachments } from './attachments.js';
-import { buildChatPrompt, buildGeneralPrompt, validateReferences } from './context.js';
+import { preparePaperTurn, buildGeneralPrompt, validateReferences } from './context.js';
+import { finishPaperAnswer } from './answer.js';
 import { runCodex } from './codex.js';
 import { runClaude } from './claude.js';
 import { runAgy } from './agy.js';
@@ -92,12 +93,25 @@ export function createChatService(root: string, emit: (event: ChatEvent) => void
       if (!option.reasoningLevels.includes(effort)) throw new Error('当前模型未提供该思考程度，请刷新模型列表或选择默认');
     }
     if (option?.reasoningVariants && !option.reasoningVariants[effort]) throw new Error('当前模型未提供该思考程度，请刷新模型列表后重新选择');
-    if (value.scope !== undefined && value.scope !== 'selection' && value.scope !== 'paper') throw new Error('论文上下文范围无效');
+    if (value.scope !== undefined && !['selection', 'paper', 'attached'].includes(value.scope)) throw new Error('论文上下文范围无效');
     const references = validateReferences(value.references, paper);
     if (value.attachments !== undefined && (!Array.isArray(value.attachments) || value.attachments.length > 4)) throw new Error('一次最多发送 4 张图片');
     if (value.attachments?.length && !provider.images) throw new Error(`${provider.label} 当前命令行接口不支持图片，请切换到 Codex 或 Claude Code`);
     const history = store.messages(conversation.id);
-    if (option?.images === false && (value.attachments?.length || history.some(message => message.attachments.length)))
+    const previous = history.findLast(message => message.role === 'user');
+    const general = conversation.contextMode === 'general';
+    const scope = general ? 'attached' : value.scope ?? (references.length ? 'selection' : previous?.scope ?? 'attached');
+    // Never resume a broader native session or replay its texts/images. A new
+    // selection starts a separate context, even in the same local conversation.
+    const contextStart = !general && (scope !== previous?.scope || scope === 'selection' && references.length > 0);
+    const boundary = history.findLastIndex(message => message.role === 'user' && message.contextStart);
+    const scopedHistory = contextStart ? [] : history.slice(Math.max(0, boundary));
+    const sessionId = resetSession || contextStart ? undefined : store.session(conversation.id);
+    const replay = sessionId ? [] : scopedHistory.map(message => ({
+      ...message, evidence: undefined,
+      references: message.references.map(reference => ({ ...reference, originalText: undefined })),
+    }));
+    if (option?.images === false && (value.attachments?.length || scopedHistory.some(message => message.attachments.length)))
       throw new Error('当前模型不支持图片，请选择支持图片的模型');
     if (value.messageReferences !== undefined && (!Array.isArray(value.messageReferences) || value.messageReferences.length > 8)) throw new Error('对话引用无效');
     const messageReferences = (value.messageReferences ?? []).map(reference => {
@@ -106,27 +120,31 @@ export function createChatService(root: string, emit: (event: ChatEvent) => void
       return { id: randomUUID(), messageId: source.id, quote: reference.quote };
     });
     if (!value.text.trim() && !references.length && !value.attachments?.length) throw new Error('请输入问题或添加引用、图片');
-    const sessionId = resetSession ? undefined : store.session(conversation.id);
-    const input = { ...value, references, messageReferences, text: value.text.trim() || '请解释所附材料。' };
-    // Validate the complete prompt before persisting messages or starting a model turn.
-    const prompt = conversation.contextMode === 'general' ? buildGeneralPrompt(input, sessionId ? [] : history)
-      : buildChatPrompt(paper, blocks.list(paper.id), input, sessionId ? [] : history);
-    if ((!sessionId ? history.flatMap(message => message.attachments).length : 0) + (value.attachments?.length ?? 0) > 16)
+    const input = { ...value, scope, references, messageReferences, text: value.text.trim() || '请解释所附材料。' };
+    const inherited = scope === 'selection' && !references.length
+      ? scopedHistory.findLast(message => message.role === 'user' && message.references.length)?.references : undefined;
+    // Validate the complete outbound context before saving, spawning, or changing provider.
+    const turn = scope === 'attached' ? undefined
+      : preparePaperTurn(paper, blocks.list(paper.id), { ...input, references: inherited ?? references }, replay);
+    const prompt = turn?.prompt ?? buildGeneralPrompt(input, replay);
+    const previousImages = replay.flatMap(message => message.attachments);
+    if (previousImages.length + (value.attachments?.length ?? 0) > 16)
       throw new Error('分支包含的图片过多，请新建对话后重新选择所需图片');
     const savedAttachments = attachments.saveMany(value.attachments ?? [], value.attachments?.length ? store.attachmentsForPaper(paper.id) : []);
-    const images = [...(!sessionId ? history.flatMap(message => message.attachments) : []), ...savedAttachments].map(attachment => attachments.read(attachment));
-    if (images.length > 16) throw new Error('分支包含的图片过多，请新建对话后重新选择所需图片');
+    const images = [...previousImages, ...savedAttachments].map(attachment => attachments.read(attachment));
     const date = new Date().toISOString();
     const user: ChatMessage = { id: randomUUID(), conversationId: conversation.id, role: 'user', text: input.text,
-      references, messageReferences, attachments: savedAttachments, status: 'complete', createdAt: date };
+      scope, contextStart, references, messageReferences, attachments: savedAttachments, status: 'complete', createdAt: date };
     const assistant: ChatMessage = { id: randomUUID(), conversationId: conversation.id, role: 'assistant', text: '',
       references: [], messageReferences: [], attachments: [], status: 'streaming', createdAt: date, providerId, model, effort };
-    store.selectModel(conversation.id, providerId, model, effort, resetSession);
+    store.selectModel(conversation.id, providerId, model, effort, resetSession || contextStart);
     store.saveMessage(user); store.saveMessage(assistant);
     if (!history.length && conversation.title === '新对话') store.title(conversation.id, input.text.slice(0, 42));
     const controller = new AbortController(), active = { controller, paperId: paper.id, message: assistant, timer: undefined as ReturnType<typeof setTimeout> | undefined };
     running.set(conversation.id, active);
-    const cwd = path.join(root, 'sessions', conversation.id);
+    const segment = contextStart ? user.id : scopedHistory[0]?.contextStart ? scopedHistory[0].id : '';
+    const cwd = path.join(root, 'sessions', conversation.id, segment);
+    let output = '';
     fs.mkdirSync(cwd, { recursive: true });
     publish(conversation.id);
     const flush = () => {
@@ -140,15 +158,18 @@ export function createChatService(root: string, emit: (event: ChatEvent) => void
       try {
         const runtimeModel = providerId === 'agy' ? option?.reasoningVariants?.[effort] ?? model : model;
         await runAgents[providerId]({ executable: provider.executablePath!, config: { ...provider.config, model: runtimeModel || undefined, effort: providerId === 'agy' ? undefined : effort || undefined },
-          cwd, sessionId, prompt, images, history: sessionId ? [] : history, contextMode: conversation.contextMode, signal: controller.signal,
+          cwd, sessionId, prompt, images, history: replay, contextMode: conversation.contextMode, signal: controller.signal,
           onSession(id) { if (!controller.signal.aborted && running.get(conversation.id) === active) store.setSession(conversation.id, id); },
           onText(text) {
             if (controller.signal.aborted || typeof text !== 'string') return;
-            assistant.text += text;
+            output += text;
+            const tail = output.lastIndexOf('\n') + 1;
+            assistant.text = turn && output.startsWith('@sources ', tail) ? output.slice(0, tail).trimEnd() : output;
             if (!active.timer) active.timer = setTimeout(flush, 160);
           },
         });
         if (controller.signal.aborted) throw controller.signal.reason;
+        if (turn) Object.assign(assistant, finishPaperAnswer(output, turn.sources));
         if (!assistant.text.trim()) throw new Error('Agent 返回了空回答，请检查模型与本机登录');
         assistant.status = 'complete';
       } catch (error) {

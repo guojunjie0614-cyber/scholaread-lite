@@ -294,6 +294,10 @@ export default function App() {
     if (currentIdRef.current === note.paperId) setNotes(previous => [...previous, note]);
   }, [currentIdRef, setNotes]);
   const handleChatRequest = useCallback((id: string) => setChatRequest(value => value?.id === id ? null : value), []);
+  const openSource = (page: number, blockId?: string) => {
+    if (!current || current.id !== currentIdRef.current || page < 1 || page > (current.pageCount ?? Infinity)) return;
+    reader.current?.jumpTo(page, blockId, !blockId);
+  };
   const jumpToReference = (reference: PaperReference) => {
     const normalized = (text: string) => text.replace(/\s+/g, ' ').trim();
     const text = normalized(reference.originalText || reference.quote);
@@ -423,13 +427,10 @@ export default function App() {
           open={panelOpen}
           tab={panelTab}
           onTabChange={setPanelTab}
-          chat={<ChatPanel paper={current} request={chatRequest?.paperId === current.id ? chatRequest : null}
+          paper={current} onSource={openSource}
+          chat={<ChatPanel paper={current} blocks={blocks} onSource={openSource} request={chatRequest?.paperId === current.id ? chatRequest : null}
             onRequestHandled={handleChatRequest} onJump={jumpToReference} onError={notify}
-            onSaveNote={async text => {
-              const note = await api.notes.create({ paperId: current.id, body: text, kind: 'note', color: 'blue' });
-              addNote(note);
-              notify('已保存到笔记');
-            }} />}
+            onSaveNote={addNote} />}
           notes={notes}
           blocks={blocks}
           onJump={(blockId, page) => {

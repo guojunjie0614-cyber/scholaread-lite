@@ -14,7 +14,8 @@ import { lineTextRuns, linesTextRuns, joinTextRuns } from './inline-text';
 import { identifyFrontMatter, identifyPublicationHeaders, identifyRepeatedPublicationHeaders, splitByline } from './front-matter';
 import { classifyReadingRoles } from './reading-roles';
 import { classifyReferences, outlinedAppendix, endsReferenceSection, isBibliographicLine, isBibliographicEntryStart } from './references';
-import { isReferenceHeading } from '@shared/reading-content';
+import { isReadingContent, isReferenceHeading } from '@shared/reading-content';
+import { assertReflowBlocks } from '@shared/reflow-validation';
 import { composeDottedEquals, composeEquationNumbers, hasUnmappedGlyphs, recoverEncodedGlyphs, splitInterleavedMathRuns } from './glyph-recovery';
 import { createDocumentLexiconAccumulator, shouldKeepEndOfLineHyphen, type DocumentLexicon } from '@shared/english-lexicon';
 import { PageTextBuffer, type PageText } from './page-text';
@@ -73,6 +74,8 @@ export interface AnalyzeOptions {
   signal?: AbortSignal;
   ocrPage?: (page: PDFPageProxy, signal?: AbortSignal) => Promise<RawItem[]>;
   onProgress?: (done: number, total: number) => void;
+  /** Temporary first-open projection. Only the final return value is a complete document. */
+  preview?: { page: number; resume?: boolean; publish: (blocks: Block[]) => void };
 }
 
 const HEADING = /^(?:[IVXLC]{1,6}\.\s+|[A-Z]\.\s+|\d+(?:\.\d+)+\.?\s+)\S/;
@@ -1204,6 +1207,22 @@ export async function analyzeDocument(pdf: PDFDocumentProxy, paperId: string, op
   }
 }
 
+// Run only the page-local parts of front-matter classification. Document-wide
+// header and column consensus can still alter these blocks before publication.
+function previewWindow(pages: Block[][], total: number): Block[] | undefined {
+  const sample = structuredClone(pages.flat());
+  classifyReadingRoles(sample, total);
+  if (!sample.some(b => isReadingContent(b) && b.kind === 'p' && !b.sourceTextFallback && b.text.trim())) return;
+  try {
+    assertReflowBlocks(sample);
+  } catch {
+    // A provisional layout is optional. Final layout is checked independently
+    // at the database boundary, after the low-confidence page retry pass.
+    return;
+  }
+  return sample;
+}
+
 async function layoutDocument(pdf: PDFDocumentProxy, paperId: string, options: AnalyzeOptions,
   buffer: PageTextBuffer): Promise<Block[]> {
   const { signal } = options;
@@ -1247,7 +1266,16 @@ async function layoutDocument(pdf: PDFDocumentProxy, paperId: string, options: A
   const pageGutters: (number | null)[] = new Array(pdf.numPages).fill(null);
   const pageHeights = new Map<number, number>();
   const pageTransforms = new Map<number, number[]>();
-  for (let p = 1; p <= pdf.numPages; p++) {
+  // Preserve lexicon and overlay decisions from the entire PDF. Schedule the
+  // saved page first, but keep all final blocks indexed by physical page.
+  const preview = options.preview;
+  const first = preview && Number.isInteger(preview.page) && preview.page >= 1 && preview.page <= pdf.numPages ? preview.page : 1;
+  const end = Math.min(pdf.numPages, first + 2);
+  // Keep normal per-page yields on the single-publication path. When a
+  // preview is visible, cheap pages can share a frame between updates.
+  let lastYield = performance.now();
+  for (let done = 1; done <= pdf.numPages; done++) {
+    const p = (first + done - 2) % pdf.numPages + 1;
     pageBlocks[p - 1] = await withPage(pdf, p, signal, page => {
       const viewport = page.getViewport({ scale: 1 });
       pageHeights.set(p, viewport.height);
@@ -1257,11 +1285,19 @@ async function layoutDocument(pdf: PDFDocumentProxy, paperId: string, options: A
         onPageGutter: ratio => { pageGutters[p - 1] = ratio; },
       }, buffer.take(p));
     });
-    options.onProgress?.(p, pdf.numPages);
+    // Include the following pages on resume: a lone, short page would clamp
+    // a saved reading line near its bottom before the rest of the text arrives.
+    if (preview && done < pdf.numPages && (p === end || p === 1 && first === 1 && !preview.resume)) {
+      const sample = previewWindow(pageBlocks.slice(first - 1, p), pdf.numPages);
+      if (sample) preview.publish(sample);
+      signal?.throwIfAborted();
+    }
+    options.onProgress?.(done, pdf.numPages);
     signal?.throwIfAborted();
-    const turn = Promise.withResolvers<void>();
-    setTimeout(turn.resolve, 0);
-    await turn.promise;
+    if (!preview || done === 1 || performance.now() - lastYield >= 16) {
+      await new Promise<void>(resolve => setTimeout(resolve, 0));
+      lastYield = performance.now();
+    }
   }
 
   // If the document has a strong masked double-column layout consensus (>=60% of pages),

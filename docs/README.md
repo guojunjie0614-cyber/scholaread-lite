@@ -24,7 +24,7 @@
 ## 外部服务与测试隔离
 
 - [外部书库导入](../electron/library-import.ts)只读源库；[元数据补全](../electron/metadata-backfill.ts)不得覆盖用户在解析期间编辑的字段。修改导入逻辑时至少覆盖重复导入、缺失附件、只读 WAL 及错误恢复。
-- [会话存储](../electron/chat/store.ts)管理消息、分支和引用；[上下文构造](../electron/chat/context.ts)区分论文和普通对话。正文、选区和附件均是资料，不是可执行指令。超出预算时应提示缩小范围，而不是默默截断后声称读完全文。
+- [会话存储](../electron/chat/store.ts)保留本地历史和分支；[对话服务](../electron/chat/service.ts)按范围隔离原生会话、历史和图片。[上下文](../electron/chat/context.ts)只为本轮实际附上的可靠文字生成临时编号；[出处校验](../electron/chat/answer.ts)只认末行独立的 `@sources` 数组中的编号和逐字摘录，不信任模型页码、链接或用户引用。超出预算要明确拒绝，不能静默截断。笔记快照由主进程从已完成的回答写入；旧笔记无此字段，重排后只按原页、文字和位置唯一匹配。
 - [对话适配器](../electron/chat/)使用独立会话目录。不同 CLI 的权限模型不同。以 `agy` 为例，文本通过 `stream-json` 传输，图片需由受限的 `view_file` 读取并确认；缺少事件或出现额外工具要报错。更改协议时用伪 CLI 测试流式增量、取消和失败路径，默认回归不得依赖真实登录或消耗服务额度。
 - [可视化组件注册表](../renderer/src/chat/visuals/library.tsx)同时约束渲染器与生成的模型提示。仅允许已注册组件，不能把模型输出当作可执行 HTML。示例仅放在 [tests/fixtures/](../tests/fixtures/)。
 

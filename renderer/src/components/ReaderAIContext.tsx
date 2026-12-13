@@ -24,8 +24,8 @@ export function RegionAIButton({ doc, page, crop, caption = '', onSent }: {
       const matches = context.blocks.filter(block => block.page === page && block.crop?.every((value, index) => Math.abs(value - crop[index]) < 1));
       const sourceIds = new Set(matches.flatMap(block => [block.id, ...(block.parentBlockId ? [block.parentBlockId] : [])]));
       const captions = context.blocks.filter(block => block.page === page && block.kind === 'caption' && block.parentBlockId && sourceIds.has(block.parentBlockId));
-      const sources = matches.length ? [...matches, ...captions] : context.blocks.filter(block => block.page === page);
-      const sourceText = captions.map(block => block.text).join('\n') || caption || matches.map(block => block.text).filter(Boolean).join('\n') || '论文图表或公式';
+      const sources = [...matches, ...captions];
+      const sourceText = captions.map(block => block.text).join('\n') || caption || '论文图表或公式';
       const blob = await cropPageRegionBlob(doc, page, crop, 2, { priority: 100 });
       const dataUrl = await new Promise<string>((resolve, reject) => {
         const reader = new FileReader();

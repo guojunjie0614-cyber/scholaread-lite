@@ -250,6 +250,55 @@ try {
     await Promise.all([run('Original text from one PDF file.'), run('Different text from a replacement file.')]);
     await run('Reopened once again after both completed.');
   });
+  await check('first-open windows are detached, bounded and independent of the final reading order', async () => {
+    const visits = [];
+    const pdf = { numPages: 7, getPage: async p => {
+      visits.push(p);
+      const stamp = { ...item('STAMP', 0, 0, 84), transform: [60, 60, -60, 60, 295, 360] };
+      return page([item('This is the original paragraph on physical page ' + p + '.', 45, 140, 420), stamp]);
+    } };
+    const baseline = await analyzeDocument(pdf, 'source', { keepFigures: true });
+    assert.equal(baseline.length, pdf.numPages);
+    for (const requested of [1, 4, 6, 7, 0, 8, NaN]) {
+      visits.length = 0;
+      const first = [4, 6, 7].includes(requested) ? requested : 1;
+      const windows = [], progress = [];
+      const result = await analyzeDocument(pdf, 'source', {
+        keepFigures: true, preview: { page: requested, publish: sample => {
+          assert(!sample.some(b => b.text.includes('STAMP')), 'global overlays must be removed before preview');
+          assert(progress.length < pdf.numPages - 1);
+          windows.push(sample.map(b => b.page));
+          sample[0].text = 'detached';
+          sample[0].textRuns[0].text = 'detached';
+        } },
+        onProgress: (done, total) => { assert.equal(total, pdf.numPages); progress.push(done); },
+      });
+      assert.equal(visits[pdf.numPages], first);
+      assert.equal(visits.length, 2 * pdf.numPages, 'no extra page loads');
+      assert.deepEqual(progress, [1, 2, 3, 4, 5, 6, 7]);
+      assert.deepEqual(windows.at(-1), [first, first + 1, first + 2].filter(p => p <= pdf.numPages));
+      assert(windows.every(pages => pages[0] === first && pages.length <= 3));
+      assert.deepEqual(result, baseline);
+    }
+    const resumed = [];
+    await analyzeDocument(pdf, 'source', {
+      keepFigures: true,
+      preview: { page: 1, resume: true, publish: sample => resumed.push(sample.map(b => b.page)) },
+    });
+    assert.deepEqual(resumed, [[1, 2, 3]], 'do not clamp a resumed position to a single page');
+    const controller = new AbortController();
+    visits.length = 0;
+    await assert.rejects(analyzeDocument(pdf, 'source', {
+      keepFigures: true, signal: controller.signal,
+      preview: { page: 1, publish: () => controller.abort() },
+      onProgress: () => assert.fail('cancelled preview reported progress'),
+    }), { name: 'AbortError' });
+    assert.equal(visits.length, pdf.numPages + 1);
+    const blank = { numPages: 4, getPage: async () => page([]) };
+    await analyzeDocument(blank, 'blank', {
+      keepFigures: true, preview: { page: 1, publish: () => assert.fail('empty pages are not a text preview') },
+    });
+  });
   await check('the page text buffer has both count and size bounds and consumes entries once', () => {
     const buffer = new modules['page-text'].PageTextBuffer();
     const text = { items: [item('short', 30, 20)], styles: {} };

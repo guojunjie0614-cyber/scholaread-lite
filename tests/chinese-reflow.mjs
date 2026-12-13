@@ -243,6 +243,29 @@ try {
   'a successful title-only retry cannot mark a still-failed abstract as ready');
   assert.equal(translationPageFeedback([cacheBlocks[0], abstract], 1, mixedCache.translations, {}).status, 'ready');
 
+  // A clipped paragraph and a heading precede real text in the first
+  // request. Prioritize its first readable paragraph *after* packing.
+  const article = [
+    block('top', 'p', 'A'.repeat(350)), block('subtitle', 'h3', 'Theory'),
+    block('read', 'p', 'B'.repeat(370)), block('other', 'p', 'C'.repeat(640)),
+    block('offscreen', 'p', 'D'.repeat(500)), block('end', 'p', 'E'.repeat(200)),
+  ].map((b, ord) => ({ ...b, ord }));
+  const packets = [];
+  const ordered = await prepareChineseReflow(article, {}, async (texts, target, batch) => {
+    packets.push([batch.priority, batch.blocks.map(b => b.id)]);
+    batch.onSegment(0, '早到 ' + texts[0]);
+    return { results: texts.map(t => '其余 ' + t) };
+  }, { ...options, scope: 'reading', concurrency: 1,
+    getVisibleBlockIds: () => ['top', 'subtitle', 'read', 'other'],
+    isReadableBody: id => id === 'read' || id === 'other' });
+  assert.deepEqual(packets, [
+    ['visible', ['read', 'top', 'subtitle']], ['visible', ['other']], ['background', ['offscreen', 'end']],
+  ]);
+  assert.equal(ordered.read.text, '早到 ' + article[2].text);
+  assert.equal(ordered.top.text, '其余 ' + article[0].text);
+  assert.equal(ordered.subtitle.text, '其余 Theory');
+  assert.deepEqual(Object.keys(ordered).sort(), article.map(b => b.id).sort());
+
   // Visible body precedes visible captions; missing earlier body keeps reading continuity.
   const priorityBlocks = [
     { ...block('priority-caption', 'caption', 'Caption'), ord: 4 },

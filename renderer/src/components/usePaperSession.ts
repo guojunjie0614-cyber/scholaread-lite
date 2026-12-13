@@ -5,6 +5,17 @@ import { loadPdf, releasePdfResources, type PDFDocumentProxy } from '@/lib/pdf';
 import { analyzeDocument, REFLOW_ENGINE_VERSION } from '@/reflow/analyze';
 import { recognizePage } from '@/reflow/ocr';
 
+// A second mount of up to three pages can cost more than it saves on short
+// papers. Restrict first-open projections to at most a tenth of the document.
+const MIN_PREVIEW_PAGES = 30;
+
+export interface AnalysisProgress {
+  done: number;
+  total: number;
+  /** Never exposed to notes, the chat context, translation, or persistent storage. */
+  preview?: Block[];
+}
+
 interface Session {
   id: string;
   loading: AbortController;
@@ -39,7 +50,7 @@ export function usePaperSession(
   const [readerRevision, setReaderRevision] = useState(0);
   const [blocks, setBlocks] = useState<Block[]>([]);
   const [notes, setNotes] = useState<Note[]>([]);
-  const [analyzing, setAnalyzing] = useState<{ done: number; total: number } | null>(null);
+  const [analyzing, setAnalyzing] = useState<AnalysisProgress | null>(null);
   const figures = useRef(keepFigures);
   figures.current = keepFigures;
 
@@ -67,22 +78,44 @@ export function usePaperSession(
 
   // Automatic upgrades and manual reanalysis have the same cancellation and
   // commit boundary. Never delete the previous readable snapshot on failure.
-  const analyze = useCallback(async (session: Session, manual: boolean) => {
+  const analyze = useCallback(async (session: Session, manual: boolean, firstLoad = false) => {
     const { id, pdf } = session;
     if (!pdf || session.loading.signal.aborted) return;
     session.analysis?.abort();
     const run = new AbortController();
     session.analysis = run;
     const { signal } = run;
-    const options = {
-      signal, ocrPage: recognizePage, keepFigures: figures.current,
-      onProgress: (done: number, total: number) => {
-        if (!signal.aborted) setAnalyzing({ done, total });
-      },
-    };
     setAnalyzing({ done: 0, total: pdf.numPages });
     try {
-      const parsed = await analyzeDocument(pdf, id, options);
+      // Always keep an existing, fully checked snapshot on screen during an upgrade.
+      // Position read failures are reported by the Reader and must not stop parsing.
+      const opening = firstLoad && pdf.numPages >= MIN_PREVIEW_PAGES;
+      const position = opening ? await api.progress.get(id).catch(() => null) : null;
+      if (signal.aborted) return;
+      // Old libraries may have only a document-wide pixel offset. A local
+      // window cannot reconstruct it; let the full layout handle that restore.
+      const resume = position?.mode === 'reflow' && position.scroll > 0;
+      const fraction = position?.anchor?.pageFraction;
+      const canPreview = opening && (!resume || fraction !== undefined && Number.isFinite(fraction) && fraction >= 0 && fraction <= 1);
+      let preview: Block[] | undefined;
+      let nextUpdate = 0;
+      const parsed = await analyzeDocument(pdf, id, {
+        signal, ocrPage: recognizePage, keepFigures: figures.current,
+        preview: canPreview ? {
+          page: position?.page ?? 1, resume,
+          publish: sample => {
+            preview = sample;
+            nextUpdate = 0;
+          },
+        } : undefined,
+        onProgress: (done, total) => {
+          // Avoid rebuilding the reader toolbar for each cheap page.
+          const now = performance.now();
+          if (signal.aborted || done < total && now < nextUpdate) return;
+          nextUpdate = now + 100;
+          setAnalyzing({ done, total, preview });
+        },
+      });
       if (signal.aborted) return;
       await api.blocks.save(id, parsed.map(block => ({ ...block, analysisVersion: REFLOW_ENGINE_VERSION })));
       if (signal.aborted) return;
@@ -91,7 +124,9 @@ export function usePaperSession(
       if (signal.aborted) return;
       setNotes(saved.notes);
       setBlocks(saved.blocks);
-      setReaderRevision(value => value + 1);
+      // Preserve explicit jumps, mode, and the preview's reading line across promotion.
+      if (!firstLoad) setReaderRevision(value => value + 1);
+      setAnalyzing(null);
       if (manual) notify(`已重新解析 ${saved.blocks.length} 个段落`);
       else {
         await api.papers.update(id, { pageCount: pdf.numPages });
@@ -133,7 +168,7 @@ export function usePaperSession(
         session.pdf = pdf;
         setDoc(pdf);
         if (!stored.blocks.length || stored.blocks.some(block => block.analysisVersion !== REFLOW_ENGINE_VERSION)) {
-          await analyze(session, false);
+          await analyze(session, false, !stored.blocks.length);
         }
       } catch (error) {
         if (!signal.aborted) notify(error instanceof Error ? error.message : String(error));

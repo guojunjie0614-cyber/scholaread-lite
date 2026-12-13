@@ -1,14 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { Block, Note } from '@shared/types';
+import type { Note } from '@shared/types';
+import { AnswerSources, type SourceNavigation } from './AnswerSources';
 import { isReadingContent } from '@shared/reading-content';
 import { IconBook, IconNote, IconTrash } from './icons';
 import './notes.css';
 import { SelectionGroup } from './SelectionGroup';
 import { useContentTransition } from '@/lib/motion';
 
-interface Props {
+interface Props extends SourceNavigation {
   notes: Note[];
-  blocks: Block[];
   onJump: (blockId: string | null, page?: number | null) => void;
   onUpdate: (id: string, patch: Partial<Note>) => void | Promise<void>;
   onRemove: (id: string) => void | Promise<void>;
@@ -17,7 +17,7 @@ interface Props {
   onTabChange(tab: 'notes' | 'outline' | 'ai'): void;
   chat: ReactNode;
 }
-export function NotesPanel({ notes, blocks, onJump, onUpdate, onRemove, open = true, tab, onTabChange, chat }: Props) {
+export function NotesPanel({ notes, paper, blocks, onSource, onJump, onUpdate, onRemove, open = true, tab, onTabChange, chat }: Props) {
   const setTab = onTabChange;
   const contentRef = useRef<HTMLDivElement>(null);
   useContentTransition(contentRef, tab);
@@ -105,6 +105,7 @@ export function NotesPanel({ notes, blocks, onJump, onUpdate, onRemove, open = t
           </div>
         </div> : <>
           {note.body && <p className="note-body">{note.body}</p>}
+          {note.evidence && <AnswerSources paper={paper} blocks={blocks} evidence={note.evidence} onSource={onSource} />}
           {deleting === note.id ? <div className="note-delete-confirm" role="group" aria-label="删除笔记确认">
             <p>删除这条笔记和高亮？</p><div>
               <button className="btn ghost" disabled={busy} onClick={() => setDeleting(null)}>取消</button>

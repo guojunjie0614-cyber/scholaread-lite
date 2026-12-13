@@ -13,6 +13,6 @@ app.whenReady().then(async () => {
   await win.loadFile(process.argv.at(-1));
   win.setContentSize(1400, 840);
   await win.webContents.executeJavaScript('window.exerciseReader()');
-  console.log('PASS reader: same-page saves, fast switches, late reads, navigation, translation, sizing, PDF mode and analysis cancellation');
+  console.log('PASS reader: same-page saves, fast switches, late reads, navigation, translation, sizing, PDF mode, analysis cancellation and answer source links');
   app.exit(0);
 }).catch(error => { console.error(error); app.exit(1); });

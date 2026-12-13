@@ -1,3 +1,4 @@
+import type { AnswerEvidence } from './answer-evidence.js';
 import type { ChatApi } from './chat-types.js';
 
 export type BlockKind =
@@ -96,6 +97,7 @@ export interface PaperMeta {
 
 export interface Note {
   id: string;
+  evidence?: AnswerEvidence;
   paperId: string;
   blockId: string | null;
   page: number | null;

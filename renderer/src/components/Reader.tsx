@@ -2,9 +2,11 @@ import { memo, useCallback, useContext, useEffect, useImperativeHandle, useLayou
 import { TextLayer } from 'pdfjs-dist';
 import type { Block, Note, Paper, Settings, TranslationPriority } from '@shared/types';
 import { api } from '@/lib/api';
-import { firstBelow } from '@/lib/reader-position';
+import { firstBelow, hasVisibleProse } from '@/lib/reader-position';
+import { beginTranslationTiming, clearTranslationTiming } from '@/lib/translation-timing';
 import { ReflowPages } from './ReflowPages';
 import { useReaderPosition } from './useReaderPosition';
+import type { AnalysisProgress } from './usePaperSession';
 import type { PDFDocumentProxy } from '@/lib/pdf';
 import { renderPageToCanvas } from '@/lib/pdf';
 import { prepareChineseReflow, restoreCachedReflow, translationPageProgress, translationPageFeedback, translatableBlocks, type TranslatedBlocks, type TranslationPageState, type TranslationBlockState } from '@/lib/chinese-reflow';
@@ -37,7 +39,7 @@ interface Props {
   blocks: Block[];
   notes: Note[];
   settings: Settings;
-  analyzing: { done: number; total: number } | null;
+  analyzing: AnalysisProgress | null;
   ref?: Ref<ReaderNavigation>;
   onReadingChange: (reading: Partial<Settings['reading']>) => void;
   onBack: () => void;
@@ -105,22 +107,24 @@ export function Reader({
 }: Props) {
   const ai = useContext(ReaderAIContext);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const preview = blocks.length ? undefined : analyzing?.preview;
+  const displayed = preview ?? blocks;
   const pages = useMemo(() => {
     const map = new Map<number, Block[]>();
-    for (const b of blocks) {
+    for (const b of displayed) {
       if (!isReadingContent(b)) continue;
       const arr = map.get(b.page) ?? [];
       arr.push(b);
       map.set(b.page, arr);
     }
     return [...map.entries()].sort((a, b) => a[0] - b[0]);
-  }, [blocks]);
+  }, [displayed]);
 
   const blocksByPage = useMemo(() => new Map(pages), [pages]);
   const translatable = useMemo(() => translatableBlocks(blocks), [blocks]);
   const pageCount = doc?.numPages ?? Math.max(1, paper.pageCount ?? 0, pages.at(-1)?.[0] ?? 0);
   const { currentPage, mode, visiblePage, viewportListeners, userNavigation, preferUserAction, changeMode, goToPage } = useReaderPosition({
-    paperId: paper.id, scrollRef, pages, pageCount, preparing: !doc || !!analyzing, onToast,
+    paperId: paper.id, scrollRef, pages, pageCount, preparing: !doc || !!analyzing, previewing: !!preview, onToast,
   });
   useImperativeHandle(ref, () => ({ jumpTo: goToPage }));
   const pdfZoom = settings.reading.pdfZoom ?? 100;
@@ -152,7 +156,12 @@ export function Reader({
   const [translationStates, setTranslationStates] = useState<Record<string, TranslationBlockState>>({});
   const restoringTranslations = useRef(false);
   const [translationRevision, setTranslationRevision] = useState(0);
-  const translationDisplayTiming = useRef<{ run: number; context: string; provider: string; startedAt: number; blockId: string | null } | null>(null);
+  const translationTiming = useRef<ReturnType<typeof beginTranslationTiming>>(null);
+  const resetTranslationTiming = () => {
+    translationTiming.current?.stop();
+    translationTiming.current = null;
+    clearTranslationTiming();
+  };
   const selectionRequest = useRef<string | null>(null);
   const refreshRequestPriorities = () => {
     const visible = new Set(visibleBlockIds());
@@ -165,7 +174,6 @@ export function Reader({
     }
   };
   const abortTranslationRequests = () => {
-    translationDisplayTiming.current = null;
     translationController.current?.abort();
     translationController.current = null;
     for (const [requestId, request] of translationRequests.current) {
@@ -203,16 +211,12 @@ export function Reader({
   } | null>(null);
   const [selTranslation, setSelTranslation] = useState<string | null>(null);
 
+  // Cancel the outstanding frame before a different book, provider or
+  // reading mode can reuse DOM nodes from a previous click.
+  useLayoutEffect(() => resetTranslationTiming, [translationContext, mode]);
   useLayoutEffect(() => {
-    const timing = translationDisplayTiming.current;
-    if (!chinese || !timing?.blockId || timing.context !== translationContext || !translations[timing.blockId]) return;
-    if (document.getElementById(`blk-${timing.blockId}`)?.dataset.language !== 'chinese') return;
-    console.info('[translation] first current-run segment displayed', {
-      run: timing.run, scope: 'reading', provider: timing.provider,
-      firstReadableSegmentMs: Math.round((performance.now() - timing.startedAt) * 10) / 10,
-    });
-    translationDisplayTiming.current = null;
-  }, [chinese, translations, translationContext, mode]);
+    if (chinese && mode === 'reflow') translationTiming.current?.commit(currentPage);
+  }, [chinese, mode, currentPage, translations, pageTranslations]);
 
   useEffect(() => {
     translationRun.current += 1;
@@ -288,6 +292,7 @@ export function Reader({
   }, [onToast]);
 
   const captureSelection = useCallback((): Selection | null => {
+    if (preview) return null;
     const selection = window.getSelection();
     if (!selection || selection.isCollapsed || !selection.rangeCount) return null;
     const raw = selection.toString();
@@ -329,7 +334,7 @@ export function Reader({
       x: Math.min(Math.max(rect.left + rect.width / 2, 210), window.innerWidth - 210),
       y: Math.max(rect.top - 6, 70),
     };
-  }, [currentPage]);
+  }, [currentPage, preview]);
   const onMouseUp = useCallback(() => {
     const selection = captureSelection(); clearSelection(); setSel(selection);
   }, [captureSelection, clearSelection]);
@@ -353,6 +358,7 @@ export function Reader({
 
   const startTranslation = async (automatic = false, retryId?: string, refresh = false) => {
     if (translationPending.current) return;
+    if (retryId || refresh) resetTranslationTiming();
     if (restoringTranslations.current) { setChinese(true); return; }
     if (!automatic) { clearSelection(); window.getSelection()?.removeAllRanges(); }
     if (providerId === 'echo') {
@@ -389,7 +395,6 @@ export function Reader({
     const context = translationContext;
     const controller = new AbortController();
     translationController.current = controller;
-    translationDisplayTiming.current = { run, context, provider: providerId, startedAt: performance.now(), blockId: null };
     const cancelled = () => controller.signal.aborted || translationRun.current !== run || contextRef.current !== context;
     translationPending.current = true;
     if (!automatic) setTranslationError('');
@@ -432,6 +437,10 @@ export function Reader({
         scope: 'reading',
         getCurrentPage: visiblePage,
         getVisibleBlockIds: visibleBlockIds,
+        isReadableBody: id => {
+          const element = document.getElementById(`blk-${id}`);
+          return !!element && !!scrollRef.current && hasVisibleProse(element, scrollRef.current.getBoundingClientRect());
+        },
         subscribeViewport: listener => {
           const update = () => { if (!cancelled()) { refreshRequestPriorities(); listener(); } };
           viewportListeners.current.add(update);
@@ -440,8 +449,6 @@ export function Reader({
         onProgress: (done, total) => { if (!cancelled()) setTranslationProgress({ done, total }); },
         onBatch: (partial, changedIds = []) => {
           if (cancelled()) return;
-          const timing = translationDisplayTiming.current;
-          if (timing?.run === run && !timing.blockId && changedIds.length) timing.blockId = changedIds[0];
           if (chineseRef.current) {
             const selection = selectionRef.current;
             if (selection && changedIds.some(id => selection.blockIds.includes(id))) {
@@ -501,9 +508,17 @@ export function Reader({
   }, [currentPage, chinese, mode, translationContext, blocks, analyzing, translationProgress, translationRevision]);
 
   const toggleChinese = () => {
+    const startedAt = performance.now();
+    resetTranslationTiming();
     preferUserAction();
     clearSelection(); window.getSelection()?.removeAllRanges();
     if (chinese) { setChinese(false); return; }
+    if (scrollRef.current && providerId !== 'echo') {
+      const page = visiblePage();
+      const path = restoringTranslations.current ? 'restore' : translationPending.current ? 'pending'
+        : needsTranslation(page, true) ? 'request' : 'cache';
+      translationTiming.current = beginTranslationTiming(scrollRef.current, page, startedAt, path);
+    }
     if (translationPending.current) {
       setChinese(true);
       return;
@@ -621,7 +636,7 @@ export function Reader({
           <span>{mode === 'reflow' ? settings.reading.fontSize : `${pdfZoom}%`}</span>
           <IconChevronDown />
         </DesktopMenu>
-        <PageNavigation currentPage={currentPage} pageCount={pageCount} availablePages={mode === 'reflow' && pages.length ? pages.map(([page]) => page) : undefined} onJump={goToPage} />
+        <PageNavigation currentPage={currentPage} pageCount={pageCount} availablePages={mode === 'reflow' && !preview && pages.length ? pages.map(([page]) => page) : undefined} onJump={goToPage} />
         <DesktopMenu className="btn icon ghost reader-more" ariaLabel="更多阅读操作" align="end" width={196} items={[
           { id: 'retranslate', label: '用当前模型重译本页', icon: <IconTranslate />, disabled: mode !== 'reflow' || translationProgress !== null || restoringTranslations.current || analyzing !== null || providerId === 'echo', onSelect: () => { void startTranslation(false, undefined, true); } },
           { id: 'reanalyze', label: '重新解析版面', icon: <IconRefresh />, disabled: !doc || analyzing !== null, onSelect: onReanalyze },
@@ -667,13 +682,16 @@ export function Reader({
         onScroll={() => sel && clearSelection()}
       >
         {analyzing && (
-          <div className="banner" style={{ margin: '18px 40px 0', maxWidth: 760 }}>
-            正在整理版面 · {analyzing.done} / {analyzing.total} 页
+          <div className="banner analysis-progress">
+            正在整理版面 · {analyzing.done} / {analyzing.total} 页{preview && mode === 'reflow' && ' · 只读预览'}
           </div>
         )}
 
         {mode === 'reflow' ? (
           <article
+            inert={!!preview}
+            onClickCapture={preview ? event => event.stopPropagation() : undefined}
+            aria-busy={preview ? true : undefined}
             className={`article${settings.reading.fontFamily === 'sans' ? ' sans' : ''}`}
             data-language={chinese ? 'mixed' : 'original'}
             style={

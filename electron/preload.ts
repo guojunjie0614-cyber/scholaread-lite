@@ -47,6 +47,7 @@ const api = {
     rename: (id: string, title: string) => invoke<ChatState>('chat:rename', id, title),
     fork: (conversationId: string, beforeMessageId: string) => invoke<ChatState>('chat:fork', conversationId, beforeMessageId),
     send: (input: ChatSendInput) => invoke<void>('chat:send', input),
+    saveNote: (conversationId: string, messageId: string, displayText?: string) => invoke<Note>('chat:saveNote', conversationId, messageId, displayText),
     stop: (conversationId: string) => invoke<void>('chat:stop', conversationId),
     onEvent: (listener: (value: ChatEvent) => void) => {
       const handle = (_event: Electron.IpcRendererEvent, value: ChatEvent) => listener(value);
